@@ -11,7 +11,7 @@ Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://k
 - **Forschungs-Payload `ngm-probe`** (`client/platforms/ps5/probe/`, Port 9050): liest Spielspeicher nur lesend; Suche nach Werten, 16-Byte-ausgerichteten Positionsvektoren (Filter auf x/y) und Zeigern.
 - **PC-Werkzeuge**: `tools/ngm_probe.py` (Payloads senden, Speicher lesen und sichern, Suchläufe) und `tools/ngm_ptrchain.py` (Suche nach Zeigerketten).
 - **Analyse-Notizen** `docs/research/PPSA38500.md`.
-- Analyse-Notizen: erste statische Funde zum Erzeugen von Figuren (Erzeuger-Funktion, Objekt-Pool), noch nicht live geprüft.
+- Analyse-Notizen: Objekt-Pool mit vtable `0x0A78A448` (Aufbau aus dem Code und live geprüft). Ob es Figuren sind, ist noch offen. Jede Angabe ist jetzt als [bewiesen] oder [Hypothese] markiert.
 - **CI**: PS5-Payloads werden mit dem ps5-payload-sdk gebaut.
 - **`ngm-probe` 2**: kann jetzt auch in den Spielspeicher schreiben (`write`, `writebin`), Speicherrechte ändern (`protect`), Funktionen im Spiel aufrufen (`call`, bis zu 12 Ganzzahl- und 8 Float-Argumente, Zeitlimit 10 s), Systemaufrufe im Spielprozess ausführen (`syscall`) und dort Speicher anlegen (`alloc`). Neu sind außerdem: Symbole auflösen (`dlsym`), Byte-Muster mit Platzhaltern suchen (`find`), Threads und Register anzeigen (`threads`, `regs`), Bildschirm-Meldungen (`notify`) und `help`. `tools/ngm_probe.py` hat dafür `upload` und `help` bekommen.
 
