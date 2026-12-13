@@ -11,6 +11,8 @@
  *   base <pid> [handle]        module map base (handle 0 = eboot)
  *   read <pid> <addr> <len>    -> "OK <len>\n" + raw bytes (len <= 1 MiB)
  *   scan <pid> <lo> <hi>       new float scan over RW memory, value in [lo,hi], |v| >= 1
+ *   vscan <pid> <lo> <hi> [w]  new vector scan: 16-byte aligned x,y in [lo,hi] (|x|,|y| >= 1),
+ *                              -1000 < z < 5000; w=1: 4th float must be 0 or 1
  *   filter <op> [a] [b]        refine: changed | unchanged | inc | dec | range a b
  *   cands [n]                  first n candidates: addr value
  *   quit                       stop the payload
@@ -32,7 +34,7 @@
 #define PROBE_PORT 9050
 #define MAX_READ (1u << 20)
 #define CHUNK (1u << 20)
-#define MAX_CANDS (16u * 1024u * 1024u)
+#define MAX_CANDS (12u * 1024u * 1024u)
 
 typedef struct app_info {
     uint32_t app_id;
@@ -43,7 +45,7 @@ typedef struct app_info {
 } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
-typedef struct cand { uint64_t addr; float val; } __attribute__((packed)) cand;
+typedef struct cand { uint64_t addr; float val, val2; } __attribute__((packed)) cand;
 
 static cand *g_cands;
 static size_t g_ncands;
@@ -207,8 +209,45 @@ static void cmd_scan(pid_t pid, float lo, float hi) {
                 if (keep(v, lo, hi)) {
                     g_cands[g_ncands].addr = a + k;
                     g_cands[g_ncands].val = v;
+                    g_cands[g_ncands].val2 = 0;
                     g_ncands++;
                 }
+            }
+        }
+    }
+    free(r);
+    out("OK %zu candidates, %zu MiB scanned%s\n", g_ncands, scanned >> 20, g_ncands >= MAX_CANDS ? " (LIMIT)" : "");
+}
+
+static int in_xy(float v, float lo, float hi) {
+    return v == v && v >= lo && v <= hi && (v >= 1.0f || v <= -1.0f);
+}
+
+static void cmd_vscan(pid_t pid, float lo, float hi, int strict_w) {
+    size_t n, i, scanned = 0;
+    region *r = get_maps(pid, &n);
+    if (!r) { out("ERR vmmap %d\n", errno); return; }
+    if (!g_cands) g_cands = malloc((size_t)MAX_CANDS * sizeof(cand));
+    if (!g_cands) { free(r); out("ERR nomem\n"); return; }
+    g_ncands = 0;
+    g_pid = pid;
+    for (i = 0; i < n && g_ncands < MAX_CANDS; i++) {
+        uint64_t a;
+        if ((r[i].prot & 3) != 3 || (r[i].prot & 4)) continue;
+        for (a = r[i].start; a < r[i].end && g_ncands < MAX_CANDS; a += CHUNK) {
+            size_t len = (size_t)((r[i].end - a) < CHUNK ? (r[i].end - a) : CHUNK), k;
+            if (proc_read(pid, a, g_chunk, len) != 0) continue;
+            scanned += len;
+            for (k = (16 - (a & 15)) & 15; k + 16 <= len && g_ncands < MAX_CANDS; k += 16) {
+                float v[4];
+                memcpy(v, g_chunk + k, 16);
+                if (!in_xy(v[0], lo, hi) || !in_xy(v[1], lo, hi)) continue;
+                if (!(v[2] == v[2] && v[2] > -1000.0f && v[2] < 5000.0f)) continue;
+                if (strict_w && !(v[3] == 0.0f || v[3] == 1.0f)) continue;
+                g_cands[g_ncands].addr = a + k;
+                g_cands[g_ncands].val = v[0];
+                g_cands[g_ncands].val2 = v[1];
+                g_ncands++;
             }
         }
     }
@@ -223,18 +262,19 @@ static void cmd_filter(const char *op, float a, float b) {
     if (!g_ncands) { out("ERR no scan\n"); return; }
     for (i = 0; i < g_ncands; i++) {
         uint64_t addr = g_cands[i].addr;
-        float old = g_cands[i].val, now;
+        float old = g_cands[i].val, old2 = g_cands[i].val2, now, now2;
         int ok;
-        if (!(win_len && addr >= win && addr + 4 <= win + win_len)) {
+        if (!(win_len && addr >= win && addr + 8 <= win + win_len)) {
             win = addr & ~(uint64_t)0xFFFF;
             win_len = 0x10000;
             win_ok = proc_read(g_pid, win, g_chunk, (size_t)win_len) == 0;
         }
         if (!win_ok) continue;
         memcpy(&now, g_chunk + (addr - win), 4);
+        memcpy(&now2, g_chunk + (addr - win) + 4, 4);
         if (now != now) continue;
-        if (!strcmp(op, "changed")) ok = now != old;
-        else if (!strcmp(op, "unchanged")) ok = now == old;
+        if (!strcmp(op, "changed")) ok = now != old || now2 != old2;
+        else if (!strcmp(op, "unchanged")) ok = now == old && now2 == old2;
         else if (!strcmp(op, "inc")) ok = now > old;
         else if (!strcmp(op, "dec")) ok = now < old;
         else if (!strcmp(op, "range")) ok = now >= a && now <= b;
@@ -242,6 +282,7 @@ static void cmd_filter(const char *op, float a, float b) {
         if (ok) {
             g_cands[kept].addr = addr;
             g_cands[kept].val = now;
+            g_cands[kept].val2 = now2;
             kept++;
         }
     }
@@ -252,21 +293,22 @@ static void cmd_filter(const char *op, float a, float b) {
 static void cmd_cands(size_t n) {
     size_t i;
     for (i = 0; i < n && i < g_ncands; i++)
-        out("%012llx %f\n", (unsigned long long)g_cands[i].addr, (double)g_cands[i].val);
+        out("%012llx %f %f\n", (unsigned long long)g_cands[i].addr, (double)g_cands[i].val, (double)g_cands[i].val2);
     out("END\n");
 }
 
 /* ------------------------------------------------------------ main */
 
 static int handle(char *line) {
-    char cmd[16] = {0}, s1[32] = {0}, s2[32] = {0}, s3[32] = {0};
-    int argc = sscanf(line, "%15s %31s %31s %31s", cmd, s1, s2, s3);
+    char cmd[16] = {0}, s1[32] = {0}, s2[32] = {0}, s3[32] = {0}, s4[32] = {0};
+    int argc = sscanf(line, "%15s %31s %31s %31s %31s", cmd, s1, s2, s3, s4);
     if (argc <= 0) return 1;
     if (!strcmp(cmd, "ps")) cmd_ps();
     else if (!strcmp(cmd, "maps") && argc >= 2) cmd_maps((pid_t)atoi(s1));
     else if (!strcmp(cmd, "base") && argc >= 2) cmd_base((pid_t)atoi(s1), argc >= 3 ? (uint32_t)atoi(s2) : 0);
     else if (!strcmp(cmd, "read") && argc >= 4) cmd_read((pid_t)atoi(s1), strtoull(s2, NULL, 16), (size_t)strtoul(s3, NULL, 0));
     else if (!strcmp(cmd, "scan") && argc >= 4) cmd_scan((pid_t)atoi(s1), strtof(s2, NULL), strtof(s3, NULL));
+    else if (!strcmp(cmd, "vscan") && argc >= 4) cmd_vscan((pid_t)atoi(s1), strtof(s2, NULL), strtof(s3, NULL), argc >= 5 && atoi(s4));
     else if (!strcmp(cmd, "filter") && argc >= 2) cmd_filter(s1, strtof(s2, NULL), strtof(s3, NULL));
     else if (!strcmp(cmd, "cands")) cmd_cands(argc >= 2 ? (size_t)atoi(s1) : 50);
     else if (!strcmp(cmd, "quit")) { out("OK bye\n"); return 0; }
