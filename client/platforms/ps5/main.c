@@ -1,6 +1,8 @@
 /* NextGenM PS5 payload entry point.
  *
- * Runs the network side of NextGenM on its own thread. Load it with a payload
+ * Runs the NextGenM payload update loop. The current implementation is a
+ * single loop; a separate network worker and verified game-thread handoff
+ * have not been implemented yet. Load it with a payload
  * loader on a jailbroken PS5 while the game runs.
  *
  * Until the game hooks exist (game_ps5.c), you can test networking from the
