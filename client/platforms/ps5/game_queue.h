@@ -28,6 +28,7 @@ typedef enum ps5_game_command_type {
 typedef struct ps5_game_command {
     ps5_game_command_type type;
     uint16_t player_id;
+    uint32_t generation; /* rejects acknowledgements from an older player lifecycle */
     uint8_t platform;
     char name[PS5_GAME_QUEUE_NAME_LEN];
     ngm_player_state state;
