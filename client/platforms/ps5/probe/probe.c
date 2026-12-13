@@ -861,6 +861,22 @@ static void cmd_bp(pid_t pid, uint64_t addr, uint64_t timeout_ms, size_t stack_b
     /* the process is stopped here (hit, timeout or error): undo the patch */
     kernel_proc_copyin(pid, &orig, (intptr_t)addr, 1);
     kernel_mprotect(pid, (intptr_t)page, 0x4000, prot);
+    /* Other threads may have hit the int3 at the same time: they stop with
+     * rip = addr+1 and a pending SIGTRAP. Rewind them, report the stop to
+     * nobody (continue with signal 0) and drain for a short while, so no
+     * stray SIGTRAP reaches the game after we detach (that would kill it). */
+    {
+        static lwpid_t tids[2048];
+        int nt = get_threads(pid, tids, 2048), k;
+        for (k = 0; k < nt; k++) {
+            struct reg o;
+            if (tids[k] == tid) continue;
+            if (sys_ptrace(PT_GETREGS, tids[k], (caddr_t)&o, 0) == 0 && (uint64_t)o.r_rip == addr + 1) {
+                o.r_rip = (register_t)addr;
+                sys_ptrace(PT_SETREGS, tids[k], (caddr_t)&o, 0);
+            }
+        }
+    }
     if (hit) {
         uint64_t rbp = (uint64_t)r.r_rbp, stk[0x400];
         int k;
@@ -892,6 +908,37 @@ static void cmd_bp(pid_t pid, uint64_t addr, uint64_t timeout_ms, size_t stack_b
         if (stack_bytes && proc_read(pid, (uint64_t)r.r_rsp, stk, stack_bytes) == 0)
             for (k = 0; k < (int)(stack_bytes / 8); k++)
                 out("stk +%03x %llx\n", k * 8, (unsigned long long)stk[k]);
+    }
+    /* drain: let the game run 300 ms under our control, swallow late traps */
+    {
+        uint64_t d0 = ms_now();
+        if (sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) == 0) {
+            while (ms_now() - d0 < 300) {
+                pid_t w = waitpid(pid, &st, WNOHANG);
+                if (w == pid && WIFSTOPPED(st)) {
+                    struct ptrace_lwpinfo li;
+                    int sig = WSTOPSIG(st);
+                    if (sys_ptrace(PT_LWPINFO, pid, (caddr_t)&li, sizeof(li)) == 0 && sig == SIGTRAP) {
+                        struct reg o;
+                        if (sys_ptrace(PT_GETREGS, li.pl_lwpid, (caddr_t)&o, 0) == 0 && (uint64_t)o.r_rip == addr + 1) {
+                            o.r_rip = (register_t)addr;
+                            sys_ptrace(PT_SETREGS, li.pl_lwpid, (caddr_t)&o, 0);
+                        }
+                        sig = 0;
+                    }
+                    sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, sig == SIGSTOP ? 0 : sig);
+                } else if (w == pid) {
+                    out("ERR process died\n");
+                    return;
+                }
+                usleep(500);
+            }
+            kill(pid, SIGSTOP);
+            for (;;) { /* wait for our SIGSTOP; pass anything else on */
+                if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) || WSTOPSIG(st) == SIGSTOP) break;
+                sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st));
+            }
+        }
     }
     pt_detach(pid);
     if (hit) out("END\n");
