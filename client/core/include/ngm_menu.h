@@ -7,7 +7,9 @@
  *   3. draws ngm_menu_view() every frame while view.visible is set,
  *   4. opens the system keyboard when view.wants_text is set and passes the
  *      result to ngm_menu_text() (NULL = cancelled),
- *   5. calls ngm_menu_update() regularly from the network thread. */
+ *   5. calls ngm_menu_update() regularly from the payload update context.
+ *      PS5 note: the current port runs this in main.c's payload loop; it is
+ *      not yet separated from game callbacks by a thread-safe queue. */
 #ifndef NGM_MENU_H
 #define NGM_MENU_H
 
