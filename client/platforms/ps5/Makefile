@@ -23,8 +23,8 @@ SRCS := main.c game_ps5.c \
         $(CORE)/src/ngm_protocol.c $(CORE)/src/ngm_net.c $(CORE)/src/ngm_client.c \
         $(CORE)/src/ngm_serverlist.c $(CORE)/src/ngm_menu.c
 
-CFLAGS := -std=c99 -O2 -Wall -I$(CORE)/include -D_DEFAULT_SOURCE
-LDLIBS := -lm
+CFLAGS := -std=c99 -O2 -Wall -Wno-unreachable-code-generic-assoc -I$(CORE)/include -D_DEFAULT_SOURCE
+LDLIBS :=
 
 all: $(ELF)
 
