@@ -29,5 +29,14 @@ target_link_libraries(ngm_core_tests ngm_core)
 add_executable(ngm-sim platforms/desktop-sim/main.c)
 target_link_libraries(ngm-sim ngm_core)
 
+# The PS5 command queue uses GCC/Clang atomics and can be host-tested on CI.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(ngm_ps5_queue_tests
+    platforms/ps5/test_game_queue.c
+    platforms/ps5/game_queue.c)
+  target_include_directories(ngm_ps5_queue_tests PRIVATE core/include platforms/ps5)
+  add_test(NAME ps5_game_queue COMMAND ngm_ps5_queue_tests)
+endif()
+
 enable_testing()
 add_test(NAME core COMMAND ngm_core_tests)
