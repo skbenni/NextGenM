@@ -15,6 +15,7 @@
  *                              -1000 < z < 5000; w=1: 4th float must be 0 or 1
  *   filter <op> [a] [b]        refine: changed | unchanged | inc | dec | range a b
  *   cands [n]                  first n candidates: addr value
+ *   ptrscan <pid> <lo> <hi>    8-aligned qwords in readable memory with lo <= v < hi (max 4096)
  *   quit                       stop the payload
  * Answers end with "END\n" (lists) or "OK ..."/"ERR ..." lines. */
 #include <sys/types.h>
@@ -290,6 +291,30 @@ static void cmd_filter(const char *op, float a, float b) {
     out("OK %zu candidates\n", g_ncands);
 }
 
+static void cmd_ptrscan(pid_t pid, uint64_t lo, uint64_t hi) {
+    size_t n, i, found = 0;
+    region *r = get_maps(pid, &n);
+    if (!r) { out("ERR vmmap %d\n", errno); return; }
+    for (i = 0; i < n && found < 4096; i++) {
+        uint64_t a;
+        if (!(r[i].prot & 1)) continue; /* readable (incl. read-only data) */
+        for (a = r[i].start; a < r[i].end && found < 4096; a += CHUNK) {
+            size_t len = (size_t)((r[i].end - a) < CHUNK ? (r[i].end - a) : CHUNK), k;
+            if (proc_read(pid, a, g_chunk, len) != 0) continue;
+            for (k = 0; k + 8 <= len && found < 4096; k += 8) {
+                uint64_t v;
+                memcpy(&v, g_chunk + k, 8);
+                if (v >= lo && v < hi) {
+                    out("%012llx %012llx\n", (unsigned long long)(a + k), (unsigned long long)v);
+                    found++;
+                }
+            }
+        }
+    }
+    free(r);
+    out("END\n");
+}
+
 static void cmd_cands(size_t n) {
     size_t i;
     for (i = 0; i < n && i < g_ncands; i++)
@@ -310,6 +335,7 @@ static int handle(char *line) {
     else if (!strcmp(cmd, "scan") && argc >= 4) cmd_scan((pid_t)atoi(s1), strtof(s2, NULL), strtof(s3, NULL));
     else if (!strcmp(cmd, "vscan") && argc >= 4) cmd_vscan((pid_t)atoi(s1), strtof(s2, NULL), strtof(s3, NULL), argc >= 5 && atoi(s4));
     else if (!strcmp(cmd, "filter") && argc >= 2) cmd_filter(s1, strtof(s2, NULL), strtof(s3, NULL));
+    else if (!strcmp(cmd, "ptrscan") && argc >= 4) cmd_ptrscan((pid_t)atoi(s1), strtoull(s2, NULL, 16), strtoull(s3, NULL, 16));
     else if (!strcmp(cmd, "cands")) cmd_cands(argc >= 2 ? (size_t)atoi(s1) : 50);
     else if (!strcmp(cmd, "quit")) { out("OK bye\n"); return 0; }
     else out("ERR unknown command\n");
