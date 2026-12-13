@@ -5,6 +5,7 @@ set -euo pipefail
 SERVER="$1"; SIM="$2"
 PORT=27499
 LOG="$(mktemp -d)"
+# shellcheck disable=SC2329  # called via trap
 cleanup() { kill "$SP" 2>/dev/null || true; rm -rf "$LOG"; }
 
 printf 'port = %s\nname = "CI"\n' "$PORT" > "$LOG/server.toml"
