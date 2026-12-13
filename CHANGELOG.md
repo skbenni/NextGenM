@@ -5,6 +5,26 @@ Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Hinzugefügt
+- **PS5: Spielerposition aus GTA VI** (PPSA38500, nur Version 01.002.001): Der Payload liest die Position des lokalen Spielers (nur lesend) und sendet sie an den Server. Adressen stehen in `client/platforms/ps5/gta6_offsets.h`. Vor dem Lesen wird anhand eines bekannten Werts geprüft, ob genau diese Spielversion läuft; sonst wird nichts gelesen.
+- Die an den Server gemeldete Spielversion kommt jetzt aus der erkannten Spielversion (`ps5_game_version()`, 0 solange das Spiel nicht läuft) statt aus einer Konstante beim Bauen.
+- **Forschungs-Payload `ngm-probe`** (`client/platforms/ps5/probe/`, Port 9050): liest Spielspeicher nur lesend; Suche nach Werten, 16-Byte-ausgerichteten Positionsvektoren (Filter auf x/y) und Zeigern.
+- **PC-Werkzeuge**: `tools/ngm_probe.py` (Payloads senden, Speicher lesen und sichern, Suchläufe) und `tools/ngm_ptrchain.py` (Suche nach Zeigerketten).
+- **Analyse-Notizen** `docs/research/PPSA38500.md`.
+- **CI**: PS5-Payloads werden mit dem ps5-payload-sdk gebaut.
+
+### Geändert
+- PS5-Build mit `-std=gnu99` und `-DNGM_PS5=1`; libm kommt aus der SDK-libc, eine SDK-Header-Warnung ist abgeschaltet.
+- Shell-Skripte mit LF-Zeilenenden und Ausführungsrecht (`.gitattributes`); URLs zeigen auf `skbenni/NextGenM`.
+
+### Getestet
+- Live: Die PS5 ist dem Testserver beigetreten, der PC-Testclient (`ngm-sim`) sah sie an der richtigen Stelle.
+
+### Bekannte Einschränkungen
+- Im 3-Minuten-Mitschnitt änderte sich die Position nicht; ob die Adresse der Bewegung immer folgt (und nach einem Neustart des Spiels gleich bleibt), ist noch nicht bestätigt.
+- Blickrichtung wird aus der Laufrichtung berechnet; die Figur im Speicher hat noch keine stabile Zeigerkette.
+- Mitspieler-Figuren, Fahrzeuge und der Menüpunkt „Online Modus“ im Spiel fehlen weiterhin; verbunden wird per `autoconnect.txt`.
+
 ## [0.1.0] – 2026-12-13
 
 Erstes Fundament: Server, Protokoll und Client-Kern.
