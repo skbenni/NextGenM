@@ -1,15 +1,32 @@
 /* ngm-probe – NextGenM research payload for the PS5.
  *
- * A small TCP debug server (port 9050) used to find the game data NextGenM
- * needs (local player position, functions). It only READS the memory of a
- * running process – it never writes to the game or to any game file.
- * Driven from the PC with tools/ngm_probe.py.
+ * A TCP debug server (port 9050) used to find and drive the game parts NextGenM
+ * needs. Driven from the PC with tools/ngm_probe.py. Several clients can be
+ * connected at once (one thread each, commands run one at a time); a dead or
+ * stuck client no longer blocks the probe.
+ *
+ * Numbers: <pid> and <tid> decimal, <addr>/<lo>/<hi> hex (with or without 0x),
+ * <len>/<size> and call/syscall arguments C style (123, 0x7b). A call argument
+ * "f:1.5" is a float/double (xmm0..7).
  *
  * Text protocol, one command per line:
- *   ps                         processes: pid title_id name
+ *   help                       this list
+ *   ps                         processes: pid title_id name size
  *   maps <pid>                 memory regions: start end prot path
  *   base <pid> [handle]        module map base (handle 0 = eboot)
+ *   threads <pid>              threads: tid name
  *   read <pid> <addr> <len>    -> "OK <len>\n" + raw bytes (len <= 1 MiB)
+ *   write <pid> <addr> <hex>   write bytes given as hex text
+ *   writebin <pid> <addr> <len>  then exactly <len> raw bytes follow (<= 16 MiB)
+ *   protect <pid> <addr> <len> <prot>  change page rights (prot: r=1 w=2 x=4)
+ *   dlsym <pid> <module> <symbol>      address of a symbol (module e.g. libkernel.sprx)
+ *   find <pid> <lo> <hi> <pattern>     byte pattern, hex with ?? wildcards (max 4096 hits)
+ *   regs <pid> [tid]           registers of a thread (stops the game briefly)
+ *   call <pid> <addr> [args..] [@tid]  call a function in the process, max 12 integer
+ *                              + 8 float args -> "OK rax xmm0"; times out after 10 s
+ *   syscall <pid> <nr> [a1..a6] [@tid] system call inside the process -> "OK rax"
+ *   alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> "OK addr"
+ *   notify <text>              on-screen notification
  *   scan <pid> <lo> <hi>       new float scan over RW memory, value in [lo,hi], |v| >= 1
  *   vscan <pid> <lo> <hi> [w]  new vector scan: 16-byte aligned x,y in [lo,hi] (|x|,|y| >= 1),
  *                              -1000 < z < 5000; w=1: 4th float must be 0 or 1
@@ -17,13 +34,26 @@
  *   cands [n]                  first n candidates: addr value
  *   ptrscan <pid> <lo> <hi>    8-aligned qwords in readable memory with lo <= v < hi (max 4096)
  *   quit                       stop the payload
- * Answers end with "END\n" (lists) or "OK ..."/"ERR ..." lines. */
+ * Answers end with "END\n" (lists) or are one "OK ..."/"ERR ..." line.
+ *
+ * call/syscall/regs attach to the game with ptrace and stop it while they run.
+ * A called function runs on the chosen thread (default: the first one, the
+ * game's main thread) at whatever point it was stopped – only call functions
+ * that are safe there. */
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
 #include <netinet/in.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <sys/mman.h>
+#include <machine/reg.h>
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +66,36 @@
 #define MAX_READ (1u << 20)
 #define CHUNK (1u << 20)
 #define MAX_CANDS (12u * 1024u * 1024u)
+#define MAX_WRITE (16u << 20)
+#define MAX_LINE (64u * 1024u)
+#define MAX_TOK 24
+#define CALL_TIMEOUT_MS 10000
+
+#define HELP_TEXT \
+    " help                       this list\n" \
+    " ps                         processes: pid title_id name size\n" \
+    " maps <pid>                 memory regions: start end prot path\n" \
+    " base <pid> [handle]        module map base (handle 0 = eboot)\n" \
+    " threads <pid>              threads: tid name\n" \
+    " read <pid> <addr> <len>    -> \"OK <len>\\n\" + raw bytes (len <= 1 MiB)\n" \
+    " write <pid> <addr> <hex>   write bytes given as hex text\n" \
+    " writebin <pid> <addr> <len>  then exactly <len> raw bytes follow (<= 16 MiB)\n" \
+    " protect <pid> <addr> <len> <prot>  change page rights (prot: r=1 w=2 x=4)\n" \
+    " dlsym <pid> <module> <symbol>      address of a symbol (module e.g. libkernel.sprx)\n" \
+    " find <pid> <lo> <hi> <pattern>     byte pattern, hex with ?? wildcards (max 4096 hits)\n" \
+    " regs <pid> [tid]           registers of a thread (stops the game briefly)\n" \
+    " call <pid> <addr> [args..] [@tid]  call a function in the process, max 12 integer\n" \
+    "                            + 8 float args -> \"OK rax xmm0\"; times out after 10 s\n" \
+    " syscall <pid> <nr> [a1..a6] [@tid] system call inside the process -> \"OK rax\"\n" \
+    " alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> \"OK addr\"\n" \
+    " notify <text>              on-screen notification\n" \
+    " scan <pid> <lo> <hi>       new float scan over RW memory, value in [lo,hi], |v| >= 1\n" \
+    " vscan <pid> <lo> <hi> [w]  new vector scan: 16-byte aligned x,y in [lo,hi] (|x|,|y| >= 1),\n" \
+    "                            -1000 < z < 5000; w=1: 4th float must be 0 or 1\n" \
+    " filter <op> [a] [b]        refine: changed | unchanged | inc | dec | range a b\n" \
+    " cands [n]                  first n candidates: addr value\n" \
+    " ptrscan <pid> <lo> <hi>    8-aligned qwords in readable memory with lo <= v < hi (max 4096)\n" \
+    " quit                       stop the payload\n"
 
 typedef struct app_info {
     uint32_t app_id;
@@ -81,17 +141,33 @@ static void out(const char *fmt, ...) {
     if (n > 0) send_all(buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
 }
 
-static int read_line(char *buf, size_t cap) {
+/* Reads one line from fd; -1 on error/EOF or if the line is too long. */
+static int read_line(int fd, char *buf, size_t cap) {
     size_t n = 0;
-    while (n + 1 < cap) {
+    for (;;) {
         char c;
-        ssize_t r = read(g_fd, &c, 1);
+        ssize_t r = read(fd, &c, 1);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         if (c == '\n') break;
-        if (c != '\r') buf[n++] = c;
+        if (c == '\r') continue;
+        if (n + 1 >= cap) return -1;
+        buf[n++] = c;
     }
     buf[n] = 0;
     return (int)n;
+}
+
+static int read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len) {
+        ssize_t r = read(fd, p, len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        p += r;
+        len -= (size_t)r;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------ helpers */
@@ -322,31 +398,539 @@ static void cmd_cands(size_t n) {
     out("END\n");
 }
 
+/* ------------------------------------------------------------ write / process control */
+
+static int hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static uint64_t parse_hex(const char *s) { return strtoull(s, NULL, 16); }
+static uint64_t parse_num(const char *s) { return strtoull(s, NULL, 0); }
+
+static void cmd_write(pid_t pid, uint64_t addr, const char *hex) {
+    size_t n = strlen(hex), i;
+    uint8_t *buf;
+    if (n == 0 || (n & 1)) { out("ERR hex\n"); return; }
+    buf = malloc(n / 2);
+    if (!buf) { out("ERR nomem\n"); return; }
+    for (i = 0; i < n / 2; i++) {
+        int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) { free(buf); out("ERR hex\n"); return; }
+        buf[i] = (uint8_t)(hi << 4 | lo);
+    }
+    if (kernel_proc_copyin(pid, buf, (intptr_t)addr, n / 2) != 0) out("ERR write\n");
+    else out("OK %zu\n", n / 2);
+    free(buf);
+}
+
+/* The data follows the command line on the same connection. It is always
+ * consumed, even if the write fails, so the protocol stays in sync. */
+static int cmd_writebin(int fd, pid_t pid, uint64_t addr, size_t len) {
+    uint8_t *buf;
+    if (len == 0 || len > MAX_WRITE) { out("ERR len\n"); return -1; } /* stream unusable */
+    buf = malloc(len);
+    if (!buf) { out("ERR nomem\n"); return -1; }
+    if (read_exact(fd, buf, len) != 0) { free(buf); return -1; }
+    if (kernel_proc_copyin(pid, buf, (intptr_t)addr, len) != 0) out("ERR write\n");
+    else out("OK %zu\n", len);
+    free(buf);
+    return 0;
+}
+
+static void cmd_protect(pid_t pid, uint64_t addr, size_t len, int prot) {
+    int r = kernel_mprotect(pid, (intptr_t)addr, len, prot);
+    if (r != 0) out("ERR protect %d\n", r);
+    else out("OK\n");
+}
+
+static void cmd_dlsym(pid_t pid, const char *module, const char *sym) {
+    uint32_t handle = 0;
+    intptr_t a;
+    if (kernel_dynlib_handle(pid, module, &handle) != 0) { out("ERR module\n"); return; }
+    a = kernel_dynlib_dlsym(pid, handle, sym);
+    if (!a) out("ERR symbol\n");
+    else out("OK %llx\n", (unsigned long long)a);
+}
+
+/* Pattern "48 8b 05 ?? ?? ?? ??" or "488b05????????". */
+static void cmd_find(pid_t pid, uint64_t lo, uint64_t hi, const char *pat) {
+    uint8_t want[256], mask[256];
+    size_t plen = 0, n, i, found = 0;
+    const char *s = pat;
+    region *r;
+    while (*s) {
+        int a, b;
+        if (*s == ' ') { s++; continue; }
+        if (!s[1] || plen >= sizeof(want)) { out("ERR pattern\n"); return; }
+        if (s[0] == '?' && s[1] == '?') { want[plen] = 0; mask[plen++] = 0; s += 2; continue; }
+        a = hexval(s[0]);
+        b = hexval(s[1]);
+        if (a < 0 || b < 0) { out("ERR pattern\n"); return; }
+        want[plen] = (uint8_t)(a << 4 | b);
+        mask[plen++] = 0xFF;
+        s += 2;
+    }
+    if (!plen) { out("ERR pattern\n"); return; }
+    r = get_maps(pid, &n);
+    if (!r) { out("ERR vmmap %d\n", errno); return; }
+    for (i = 0; i < n && found < 4096; i++) {
+        uint64_t a, s0 = r[i].start > lo ? r[i].start : lo, e0 = r[i].end < hi ? r[i].end : hi;
+        if (s0 >= e0) continue;
+        /* chunks overlap by plen-1 bytes so matches across chunk borders are found */
+        for (a = s0; a < e0 && found < 4096; a += CHUNK - plen) {
+            size_t len = (size_t)((e0 - a) < CHUNK ? (e0 - a) : CHUNK), k, j;
+            if (len < plen) break;
+            if (proc_read(pid, a, g_chunk, len) != 0) continue;
+            for (k = 0; k + plen <= len && found < 4096; k++) {
+                for (j = 0; j < plen; j++)
+                    if ((g_chunk[k + j] & mask[j]) != want[j]) break;
+                if (j == plen) {
+                    out("%012llx\n", (unsigned long long)(a + k));
+                    found++;
+                }
+            }
+            if (len < CHUNK) break;
+        }
+    }
+    free(r);
+    out("END\n");
+}
+
+/* Threads of a process; returns count, tids in out_tids (up to cap). */
+static int get_threads(pid_t pid, lwpid_t *tids, char (*names)[24], int cap) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, pid};
+    size_t len = 0;
+    char *buf, *p;
+    int cnt = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return -1;
+    len = len * 4 / 3;
+    buf = malloc(len);
+    if (!buf) return -1;
+    if (sysctl(mib, 4, buf, &len, NULL, 0) != 0) { free(buf); return -1; }
+    for (p = buf; p < buf + len && cnt < cap;) {
+        struct kinfo_proc *ki = (struct kinfo_proc *)p;
+        if (ki->ki_structsize <= 0) break;
+        tids[cnt] = ki->ki_tid;
+        if (names) snprintf(names[cnt], 24, "%s", ki->ki_tdname);
+        cnt++;
+        p += ki->ki_structsize;
+    }
+    free(buf);
+    return cnt;
+}
+
+static void cmd_threads(pid_t pid) {
+    static lwpid_t tids[1024];
+    static char names[1024][24];
+    int n = get_threads(pid, tids, names, 1024), i;
+    if (n < 0) { out("ERR sysctl %d\n", errno); return; }
+    for (i = 0; i < n; i++) out("%d %s\n", (int)tids[i], names[i]);
+    out("END\n");
+}
+
+/* ptrace needs a debugger auth id on the PS5; it is set only for the call. */
+static int sys_ptrace(int req, pid_t pid, caddr_t addr, int data) {
+    pid_t me = getpid();
+    uint64_t authid = kernel_get_ucred_authid(me);
+    int ret, err;
+    if (!authid || kernel_set_ucred_authid(me, 0x4800000000010003ull) != 0) return -1;
+    ret = ptrace(req, pid, addr, data);
+    err = errno;
+    kernel_set_ucred_authid(me, authid);
+    errno = err;
+    return ret;
+}
+
+static int pt_attach(pid_t pid) {
+    int st;
+    if (sys_ptrace(PT_ATTACH, pid, NULL, 0) != 0) return -1;
+    if (waitpid(pid, &st, 0) < 0) { sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0); return -1; }
+    return 0;
+}
+
+static void pt_detach(pid_t pid) { sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0); }
+
+/* Default thread for calls: the first (main) thread of the process. */
+static lwpid_t pick_tid(pid_t pid, lwpid_t want) {
+    lwpid_t tids[1];
+    if (want > 0) return want;
+    return get_threads(pid, tids, NULL, 1) >= 1 ? tids[0] : (lwpid_t)pid;
+}
+
+static uint64_t ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/* An int3 in the game's code, used as return address of injected calls. */
+static pid_t g_trap_pid;
+static uint64_t g_trap;
+
+static uint64_t find_trap(pid_t pid) {
+    uint64_t a;
+    if (g_trap && g_trap_pid == pid) return g_trap;
+    for (a = 0x400000; a < 0x400000 + 0x4000000; a += 0x10000) {
+        size_t k;
+        if (proc_read(pid, a, g_chunk, 0x10000) != 0) continue;
+        for (k = 0; k < 0x10000; k++)
+            if (g_chunk[k] == 0xCC) {
+                g_trap = a + k;
+                g_trap_pid = pid;
+                return g_trap;
+            }
+    }
+    return 0;
+}
+
+typedef struct call_args {
+    uint64_t i[12];
+    int ni;
+    double f[8];
+    int nf;
+} call_args;
+
+/* Runs code inside the attached process on thread tid: sets rip/args, makes
+ * the code return to an int3 and resumes the process until it gets there.
+ * Registers (incl. FPU/SSE) of the thread are restored afterwards.
+ * syscall_nr >= 0: rip points to a "syscall" instruction, rax = nr, r10 = 4th arg. */
+static int run_in_proc(pid_t pid, lwpid_t tid, uint64_t rip, long syscall_nr, const call_args *a, uint64_t *rax,
+                       double *xmm0) {
+    struct reg bak, r;
+    struct fpreg fbak, f;
+    uint64_t trap = find_trap(pid), sp, stack[7];
+    uint64_t t0;
+    int st, k, done = 0, nstack;
+    if (!trap) return -2;
+    if (sys_ptrace(PT_GETREGS, tid, (caddr_t)&bak, 0) != 0) return -3;
+    if (sys_ptrace(PT_GETFPREGS, tid, (caddr_t)&fbak, 0) != 0) return -3;
+    r = bak;
+    f = fbak;
+    r.r_rip = (register_t)rip;
+    r.r_rdi = (register_t)a->i[0];
+    r.r_rsi = (register_t)a->i[1];
+    r.r_rdx = (register_t)a->i[2];
+    if (syscall_nr >= 0) {
+        r.r_r10 = (register_t)a->i[3];
+        r.r_rax = (register_t)syscall_nr;
+    } else {
+        r.r_rcx = (register_t)a->i[3];
+        r.r_rax = (register_t)a->nf; /* varargs: number of vector registers */
+    }
+    r.r_r8 = (register_t)a->i[4];
+    r.r_r9 = (register_t)a->i[5];
+    for (k = 0; k < a->nf; k++) {
+        memset(f.fpr_xacc[k], 0, 16);
+        memcpy(f.fpr_xacc[k], &a->f[k], 8);
+    }
+    /* new frame below the red zone; at entry rsp % 16 == 8 like after a call */
+    nstack = a->ni > 6 ? a->ni - 6 : 0;
+    sp = (((uint64_t)bak.r_rsp - 0x1000) & ~(uint64_t)15) - 8 - 8 * (uint64_t)((nstack + 1) & ~1);
+    stack[0] = trap;
+    for (k = 0; k < nstack; k++) stack[1 + k] = a->i[6 + k];
+    if (kernel_proc_copyin(pid, stack, (intptr_t)sp, 8 * (size_t)(1 + nstack)) != 0) return -4;
+    r.r_rsp = (register_t)sp;
+    if (sys_ptrace(PT_SETFPREGS, tid, (caddr_t)&f, 0) != 0) return -5;
+    if (sys_ptrace(PT_SETREGS, tid, (caddr_t)&r, 0) != 0) {
+        sys_ptrace(PT_SETFPREGS, tid, (caddr_t)&fbak, 0);
+        return -5;
+    }
+    if (sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) != 0) {
+        sys_ptrace(PT_SETREGS, tid, (caddr_t)&bak, 0);
+        sys_ptrace(PT_SETFPREGS, tid, (caddr_t)&fbak, 0);
+        return -6;
+    }
+    t0 = ms_now();
+    while (!done) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w < 0 && errno != EINTR) break;
+        if (w == pid && WIFSTOPPED(st)) {
+            struct reg now;
+            if (sys_ptrace(PT_GETREGS, tid, (caddr_t)&now, 0) == 0 && WSTOPSIG(st) == SIGTRAP &&
+                (uint64_t)now.r_rip == trap + 1) {
+                *rax = (uint64_t)now.r_rax;
+                if (xmm0) {
+                    struct fpreg fn;
+                    *xmm0 = 0;
+                    if (sys_ptrace(PT_GETFPREGS, tid, (caddr_t)&fn, 0) == 0) memcpy(xmm0, fn.fpr_xacc[0], 8);
+                }
+                done = 1;
+                break;
+            }
+            /* some other stop (signal of the game itself): pass it on */
+            sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, WSTOPSIG(st) == SIGSTOP ? 0 : WSTOPSIG(st));
+            continue;
+        }
+        if (w == pid && (WIFEXITED(st) || WIFSIGNALED(st))) return -7; /* game crashed */
+        if (ms_now() - t0 > CALL_TIMEOUT_MS) {
+            kill(pid, SIGSTOP);
+            waitpid(pid, &st, 0);
+            break;
+        }
+        usleep(200);
+    }
+    sys_ptrace(PT_SETREGS, tid, (caddr_t)&bak, 0);
+    sys_ptrace(PT_SETFPREGS, tid, (caddr_t)&fbak, 0);
+    return done ? 0 : -8;
+}
+
+static const char *run_err(int e) {
+    switch (e) {
+    case -1: return "attach";
+    case -2: return "no int3 found";
+    case -3: return "getregs";
+    case -4: return "stack";
+    case -5: return "setregs";
+    case -6: return "continue";
+    case -7: return "process died";
+    case -8: return "timeout (process state may be broken)";
+    default: return "?";
+    }
+}
+
+/* argv: args after <pid> <addr>, may end with @tid; "f:x" are floats */
+static int parse_call_args(int argc, char **argv, call_args *a, lwpid_t *tid, int max_int, int allow_float) {
+    int k;
+    memset(a, 0, sizeof(*a));
+    *tid = 0;
+    for (k = 0; k < argc; k++) {
+        if (argv[k][0] == '@') *tid = (lwpid_t)atoi(argv[k] + 1);
+        else if (argv[k][0] == 'f' && argv[k][1] == ':') {
+            if (!allow_float || a->nf >= 8) return -1;
+            a->f[a->nf++] = strtod(argv[k] + 2, NULL);
+        } else {
+            if (a->ni >= max_int) return -1;
+            a->i[a->ni++] = parse_num(argv[k]);
+        }
+    }
+    return 0;
+}
+
+static void cmd_call(pid_t pid, uint64_t addr, int argc, char **argv) {
+    call_args a;
+    lwpid_t tid;
+    uint64_t rax = 0;
+    double x0 = 0;
+    int e;
+    if (parse_call_args(argc, argv, &a, &tid, 12, 1) != 0) { out("ERR args\n"); return; }
+    if (pt_attach(pid) != 0) { out("ERR attach %d\n", errno); return; }
+    tid = pick_tid(pid, tid);
+    e = run_in_proc(pid, tid, addr, -1, &a, &rax, &x0);
+    pt_detach(pid);
+    if (e) out("ERR %s\n", run_err(e));
+    else out("OK %llx %g\n", (unsigned long long)rax, x0);
+}
+
+/* A "syscall" instruction inside libkernel of the process (the getpid
+ * wrapper, NID HoLVWNanBBc). */
+static uint64_t find_syscall_insn(pid_t pid) {
+    uint8_t code[64];
+    uint64_t f = (uint64_t)kernel_dynlib_resolve(pid, 0x1, "HoLVWNanBBc");
+    size_t k;
+    if (!f) f = (uint64_t)kernel_dynlib_resolve(pid, 0x2001, "HoLVWNanBBc");
+    if (!f || proc_read(pid, f, code, sizeof(code)) != 0) return 0;
+    for (k = 0; k + 1 < sizeof(code); k++)
+        if (code[k] == 0x0F && code[k + 1] == 0x05) return f + k;
+    return 0;
+}
+
+static int do_syscall(pid_t pid, lwpid_t tid, long nr, const call_args *a, uint64_t *rax) {
+    uint64_t sc = find_syscall_insn(pid);
+    int e;
+    if (!sc) return -2;
+    if (pt_attach(pid) != 0) return -1;
+    e = run_in_proc(pid, pick_tid(pid, tid), sc, nr, a, rax, NULL);
+    pt_detach(pid);
+    return e;
+}
+
+static void cmd_syscall(pid_t pid, long nr, int argc, char **argv) {
+    call_args a;
+    lwpid_t tid;
+    uint64_t rax = 0;
+    int e;
+    if (parse_call_args(argc, argv, &a, &tid, 6, 0) != 0) { out("ERR args\n"); return; }
+    e = do_syscall(pid, tid, nr, &a, &rax);
+    if (e == -2) out("ERR no syscall instruction\n");
+    else if (e) out("ERR %s\n", run_err(e));
+    else out("OK %llx\n", (unsigned long long)rax);
+}
+
+static void cmd_alloc(pid_t pid, size_t size, int prot) {
+    call_args a;
+    uint64_t rax = 0;
+    int e;
+    memset(&a, 0, sizeof(a));
+    a.i[0] = 0;
+    a.i[1] = (size + 0x3FFF) & ~(size_t)0x3FFF;
+    a.i[2] = PROT_READ | PROT_WRITE;
+    a.i[3] = MAP_ANON | MAP_PRIVATE;
+    a.i[4] = (uint64_t)-1;
+    a.ni = 6;
+    e = do_syscall(pid, 0, SYS_mmap, &a, &rax);
+    if (e) { out("ERR %s\n", e == -2 ? "no syscall instruction" : run_err(e)); return; }
+    if ((int64_t)rax == -1 || rax == 0) { out("ERR mmap\n"); return; }
+    if (prot != (PROT_READ | PROT_WRITE) && kernel_mprotect(pid, (intptr_t)rax, a.i[1], prot) != 0) {
+        out("ERR protect (memory at %llx stays rw)\n", (unsigned long long)rax);
+        return;
+    }
+    out("OK %llx\n", (unsigned long long)rax);
+}
+
+static void cmd_regs(pid_t pid, lwpid_t want) {
+    struct reg r;
+    lwpid_t tid;
+    if (pt_attach(pid) != 0) { out("ERR attach %d\n", errno); return; }
+    tid = pick_tid(pid, want);
+    if (sys_ptrace(PT_GETREGS, tid, (caddr_t)&r, 0) != 0) { pt_detach(pid); out("ERR getregs %d\n", errno); return; }
+    pt_detach(pid);
+    out("tid %d\n", (int)tid);
+    out("rip %llx rsp %llx rbp %llx\n", (unsigned long long)r.r_rip, (unsigned long long)r.r_rsp,
+        (unsigned long long)r.r_rbp);
+    out("rax %llx rbx %llx rcx %llx rdx %llx\n", (unsigned long long)r.r_rax, (unsigned long long)r.r_rbx,
+        (unsigned long long)r.r_rcx, (unsigned long long)r.r_rdx);
+    out("rsi %llx rdi %llx r8 %llx r9 %llx\n", (unsigned long long)r.r_rsi, (unsigned long long)r.r_rdi,
+        (unsigned long long)r.r_r8, (unsigned long long)r.r_r9);
+    out("r10 %llx r11 %llx r12 %llx r13 %llx\n", (unsigned long long)r.r_r10, (unsigned long long)r.r_r11,
+        (unsigned long long)r.r_r12, (unsigned long long)r.r_r13);
+    out("r14 %llx r15 %llx rflags %llx\n", (unsigned long long)r.r_r14, (unsigned long long)r.r_r15,
+        (unsigned long long)r.r_rflags);
+    out("END\n");
+}
+
+typedef struct notify_request {
+    char useless[45];
+    char message[3075];
+} notify_request_t;
+int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
+
+static void cmd_notify(const char *text) {
+    notify_request_t req;
+    memset(&req, 0, sizeof(req));
+    snprintf(req.message, sizeof(req.message), "%s", text);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+    out("OK\n");
+}
+
 /* ------------------------------------------------------------ main */
 
-static int handle(char *line) {
-    char cmd[16] = {0}, s1[32] = {0}, s2[32] = {0}, s3[32] = {0}, s4[32] = {0};
-    int argc = sscanf(line, "%15s %31s %31s %31s %31s", cmd, s1, s2, s3, s4);
-    if (argc <= 0) return 1;
-    if (!strcmp(cmd, "ps")) cmd_ps();
-    else if (!strcmp(cmd, "maps") && argc >= 2) cmd_maps((pid_t)atoi(s1));
-    else if (!strcmp(cmd, "base") && argc >= 2) cmd_base((pid_t)atoi(s1), argc >= 3 ? (uint32_t)atoi(s2) : 0);
-    else if (!strcmp(cmd, "read") && argc >= 4) cmd_read((pid_t)atoi(s1), strtoull(s2, NULL, 16), (size_t)strtoul(s3, NULL, 0));
-    else if (!strcmp(cmd, "scan") && argc >= 4) cmd_scan((pid_t)atoi(s1), strtof(s2, NULL), strtof(s3, NULL));
-    else if (!strcmp(cmd, "vscan") && argc >= 4) cmd_vscan((pid_t)atoi(s1), strtof(s2, NULL), strtof(s3, NULL), argc >= 5 && atoi(s4));
-    else if (!strcmp(cmd, "filter") && argc >= 2) cmd_filter(s1, strtof(s2, NULL), strtof(s3, NULL));
-    else if (!strcmp(cmd, "ptrscan") && argc >= 4) cmd_ptrscan((pid_t)atoi(s1), strtoull(s2, NULL, 16), strtoull(s3, NULL, 16));
-    else if (!strcmp(cmd, "cands")) cmd_cands(argc >= 2 ? (size_t)atoi(s1) : 50);
+static void cmd_help(void) {
+    const char *p = HELP_TEXT;
+    send_all(p, strlen(p));
+    out("END\n");
+}
+
+/* Returns 0 to stop the payload, -1 to drop the client, 1 to go on. */
+static int handle(int fd, char *line) {
+    char *argv[MAX_TOK], *rest = NULL, *p = line;
+    int argc = 0;
+    const char *cmd;
+    pid_t pid;
+    /* "notify" keeps the rest of the line as one argument */
+    while (*p && argc < MAX_TOK) {
+        while (*p == ' ' || *p == '\t') *p++ = 0;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (argc == 1 && !strcmp(argv[0], "notify")) {
+            if (*p) {
+                *p++ = 0;
+                rest = p;
+            }
+            break;
+        }
+    }
+    if (argc == 0) return 1;
+    cmd = argv[0];
+    pid = argc >= 2 ? (pid_t)atoi(argv[1]) : 0;
+    if (!strcmp(cmd, "help")) cmd_help();
+    else if (!strcmp(cmd, "ps")) cmd_ps();
+    else if (!strcmp(cmd, "maps") && argc >= 2) cmd_maps(pid);
+    else if (!strcmp(cmd, "base") && argc >= 2) cmd_base(pid, argc >= 3 ? (uint32_t)atoi(argv[2]) : 0);
+    else if (!strcmp(cmd, "threads") && argc >= 2) cmd_threads(pid);
+    else if (!strcmp(cmd, "read") && argc >= 4) cmd_read(pid, parse_hex(argv[2]), (size_t)parse_num(argv[3]));
+    else if (!strcmp(cmd, "write") && argc >= 4) {
+        /* hex may contain spaces: join everything after <addr> */
+        char hex[MAX_LINE];
+        size_t n = 0;
+        int k;
+        for (k = 3; k < argc; k++) {
+            size_t l = strlen(argv[k]);
+            if (n + l >= sizeof(hex)) { out("ERR len\n"); return 1; }
+            memcpy(hex + n, argv[k], l);
+            n += l;
+        }
+        hex[n] = 0;
+        cmd_write(pid, parse_hex(argv[2]), hex);
+    } else if (!strcmp(cmd, "writebin") && argc >= 4) {
+        if (cmd_writebin(fd, pid, parse_hex(argv[2]), (size_t)parse_num(argv[3])) != 0) return -1;
+    } else if (!strcmp(cmd, "protect") && argc >= 5)
+        cmd_protect(pid, parse_hex(argv[2]), (size_t)parse_num(argv[3]), (int)parse_num(argv[4]));
+    else if (!strcmp(cmd, "dlsym") && argc >= 4) cmd_dlsym(pid, argv[2], argv[3]);
+    else if (!strcmp(cmd, "find") && argc >= 5) {
+        char pat[1024];
+        size_t n = 0;
+        int k;
+        for (k = 4; k < argc; k++) {
+            size_t l = strlen(argv[k]);
+            if (n + l >= sizeof(pat)) { out("ERR pattern\n"); return 1; }
+            memcpy(pat + n, argv[k], l);
+            n += l;
+        }
+        pat[n] = 0;
+        cmd_find(pid, parse_hex(argv[2]), parse_hex(argv[3]), pat);
+    } else if (!strcmp(cmd, "regs") && argc >= 2) cmd_regs(pid, argc >= 3 ? (lwpid_t)atoi(argv[2]) : 0);
+    else if (!strcmp(cmd, "call") && argc >= 3) cmd_call(pid, parse_hex(argv[2]), argc - 3, argv + 3);
+    else if (!strcmp(cmd, "syscall") && argc >= 3) cmd_syscall(pid, (long)parse_num(argv[2]), argc - 3, argv + 3);
+    else if (!strcmp(cmd, "alloc") && argc >= 3)
+        cmd_alloc(pid, (size_t)parse_num(argv[2]), argc >= 4 ? (int)parse_num(argv[3]) : PROT_READ | PROT_WRITE);
+    else if (!strcmp(cmd, "notify")) cmd_notify(rest ? rest : "");
+    else if (!strcmp(cmd, "scan") && argc >= 4) cmd_scan(pid, strtof(argv[2], NULL), strtof(argv[3], NULL));
+    else if (!strcmp(cmd, "vscan") && argc >= 4)
+        cmd_vscan(pid, strtof(argv[2], NULL), strtof(argv[3], NULL), argc >= 5 && atoi(argv[4]));
+    else if (!strcmp(cmd, "filter") && argc >= 2)
+        cmd_filter(argv[1], argc >= 3 ? strtof(argv[2], NULL) : 0, argc >= 4 ? strtof(argv[3], NULL) : 0);
+    else if (!strcmp(cmd, "ptrscan") && argc >= 4) cmd_ptrscan(pid, parse_hex(argv[2]), parse_hex(argv[3]));
+    else if (!strcmp(cmd, "cands")) cmd_cands(argc >= 2 ? (size_t)atoi(argv[1]) : 50);
     else if (!strcmp(cmd, "quit")) { out("OK bye\n"); return 0; }
-    else out("ERR unknown command\n");
+    else out("ERR unknown command (try help)\n");
     return 1;
+}
+
+/* One thread per client; commands of all clients run one at a time. */
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *client_thread(void *arg) {
+    int fd = (int)(intptr_t)arg, r = 1;
+    char *line = malloc(MAX_LINE);
+    struct timeval tv = {30, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)); /* dead PC must not block us */
+    pthread_mutex_lock(&g_lock);
+    g_fd = fd;
+    out("ngm-probe 2\n");
+    pthread_mutex_unlock(&g_lock);
+    while (line && read_line(fd, line, MAX_LINE) >= 0) {
+        pthread_mutex_lock(&g_lock);
+        g_fd = fd;
+        r = handle(fd, line);
+        g_fd = -1;
+        pthread_mutex_unlock(&g_lock);
+        if (r <= 0) break;
+    }
+    free(line);
+    close(fd);
+    if (r == 0) exit(0);
+    return NULL;
 }
 
 int main(void) {
     struct sockaddr_in sa;
-    int srv, one = 1, running = 1;
-    char line[256];
+    int srv, one = 1;
 
+    signal(SIGPIPE, SIG_IGN);
     g_chunk = malloc(CHUNK);
     if (!g_chunk) return 1;
     srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -356,22 +940,20 @@ int main(void) {
     sa.sin_family = AF_INET;
     sa.sin_port = htons(PROBE_PORT);
     sa.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(srv, 1) != 0) {
+    if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(srv, 8) != 0) {
         printf("[ngm-probe] Port %d belegt\n", PROBE_PORT);
         return 1;
     }
     printf("[ngm-probe] läuft auf Port %d\n", PROBE_PORT);
-    while (running) {
-        g_fd = accept(srv, NULL, NULL);
-        if (g_fd < 0) continue;
-        out("ngm-probe 1\n");
-        while (read_line(line, sizeof(line)) >= 0)
-            if (!(running = handle(line))) break;
-        close(g_fd);
-        g_fd = -1;
+    for (;;) {
+        pthread_t th;
+        int fd = accept(srv, NULL, NULL);
+        if (fd < 0) continue;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        if (pthread_create(&th, NULL, client_thread, (void *)(intptr_t)fd) != 0) {
+            close(fd);
+            continue;
+        }
+        pthread_detach(th);
     }
-    close(srv);
-    free(g_cands);
-    free(g_chunk);
-    return 0;
 }

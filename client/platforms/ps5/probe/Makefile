@@ -1,4 +1,4 @@
-# ngm-probe: research payload (read-only memory access). Built in CI.
+# ngm-probe: research payload (read, write, call functions inside the game). Built in CI.
 PS5_HOST ?= ps5
 PS5_PORT ?= 9021
 

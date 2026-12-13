@@ -5,6 +5,11 @@
   ngm_probe.py <ps5-ip> cmd "<command>"              raw probe command (ps, maps <pid>, scan …)
   ngm_probe.py <ps5-ip> hexdump <pid> <addr> <len>   show memory
   ngm_probe.py <ps5-ip> dump <pid> <addr> <len> <out-file>   save memory to a local file
+  ngm_probe.py <ps5-ip> upload <pid> <addr> <in-file>        write a local file into memory
+  ngm_probe.py <ps5-ip> help                                 all probe commands
+
+Examples for cmd: "write <pid> <addr> 90 90", "call <pid> <addr> 1 0x20 f:1.5",
+"alloc <pid> 0x4000 7", "dlsym <pid> libkernel.sprx getpid", "find <pid> 400000 936c000 48 8d ?? ??".
 
 Dumps stay on this PC. Never commit or share them – they contain game code.
 """
@@ -33,6 +38,8 @@ def command(s, f, line):
         if len(data) != n:
             raise SystemExit("Verbindung abgebrochen")
         return data
+    if first == "":
+        raise SystemExit("Verbindung abgebrochen")
     if first.startswith(("OK", "ERR")):
         return first.strip()
     lines = [first.rstrip("\n")]
@@ -68,6 +75,12 @@ def main(argv):
     try:
         if action == "cmd":
             print(command(s, f, argv[3]))
+        elif action == "help":
+            print(command(s, f, "help"))
+        elif action == "upload":
+            pid, addr, data = int(argv[3]), int(argv[4], 16), open(argv[5], "rb").read()
+            s.sendall(f"writebin {pid} {addr:x} {len(data)}\n".encode() + data)
+            print(f.readline().decode(errors="replace").strip())
         elif action == "hexdump":
             pid, addr, n = int(argv[3]), int(argv[4], 16), int(argv[5], 0)
             data = read_mem(s, f, pid, addr, n)
