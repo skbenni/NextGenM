@@ -35,7 +35,8 @@ target_link_libraries(ngm-sim ngm_core)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   add_executable(ngm_ps5_queue_tests
     platforms/ps5/test_game_queue.c
-    platforms/ps5/game_queue.c)
+    platforms/ps5/game_queue.c
+    platforms/ps5/game_bridge.c)
   target_include_directories(ngm_ps5_queue_tests PRIVATE core/include platforms/ps5)
   add_test(NAME ps5_game_queue COMMAND ngm_ps5_queue_tests)
 endif()
