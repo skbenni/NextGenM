@@ -38,12 +38,28 @@ Für eine neue Plattform (z. B. Xbox Series oder PC):
 
 Wichtig für echtes Crossplay: Alle Plattformen müssen **dieselbe Spielversion** (gleicher Inhalt, gleiche Koordinaten, gleiche Modelle) haben. Die Positionsdaten sind Weltkoordinaten und damit plattformunabhängig.
 
-## Threading auf der Konsole
+## Threading auf der PS5: Ist-Zustand und Ziel
 
-- **Netzwerk-Thread** (Payload `main.c`): `ngm_menu_update` alle 10 ms – UDP, Serverliste, Menü-Zustand.
-- **Spiel-Thread** (Hooks): liest Tasten, zeichnet das Menü, erzeugt/bewegt Figuren.
-- Übergabe zwischen beiden über eine Warteschlange (`ps5_game_poll`). Spielfunktionen dürfen nie aus dem Netzwerk-Thread aufgerufen werden.
+### Ist-Zustand (Code in diesem Branch)
 
+- `main.c` betreibt eine Payload-Hauptschleife. Sie ruft alle 10 ms `ps5_game_poll()` und `ngm_menu_update()` auf.
+- `ngm_menu_update()` ruft synchron `ngm_client_update()` auf.
+- Der Client verarbeitet UDP-Pakete und ruft dabei synchron die Funktionen aus `ngm_game_api` auf: `remote_spawn`, `remote_update`, `remote_despawn`, `get_local_state` und `notify`.
+- Damit laufen Netzwerkverarbeitung und Game-API-Callbacks derzeit im selben Payload-Ausführungskontext. Es gibt im aktuellen PS5-Port weder einen separaten Netzwerkthread noch eine implementierte Übergabewarteschlange.
+- `ps5_game_poll()` ist momentan nur ein Stub. Es ist kein Game-Thread-Hook und macht den Aufrufer nicht zum GTA-VI-Hauptthread.
+
+Die frühere Beschreibung einer bereits vorhandenen Netzwerk-/Game-Thread-Trennung war falsch und wurde korrigiert. Die aktuellen Game-Callbacks sind Platzhalter; echte Spielobjekte dürfen noch nicht darüber manipuliert werden.
+
+### Zielarchitektur vor echten In-Game-Objekten
+
+1. Der Netzwerk-Worker übernimmt UDP, Protokoll, Timeouts und Serverzustand.
+2. Der GTA-VI-Hauptthread wird über einen nachweislich dort ausgeführten Hook identifiziert.
+3. Netzwerkereignisse werden über eine begrenzte, threadsichere Queue an den Game-Thread übergeben.
+4. Der Game-Thread verarbeitet Spawn-, Update- und Despawn-Aufträge und liefert Ergebnisse/Status zurück.
+5. Das Lesen des lokalen Spielerzustands erfolgt ebenfalls im Game-Thread oder über einen ausdrücklich threadsicheren Snapshot-Mechanismus.
+6. Queue-Überlauf, veraltete Player-IDs, Disconnects und Spiel-Neustarts müssen definiert behandelt werden.
+
+**Wichtig:** Diese Zielarchitektur ist noch nicht implementiert. Vor dem Einbau muss die Threading-API des PS5-Payload-SDKs und der tatsächliche Aufrufkontext des GTA-VI-Hooks geprüft werden. Keine Spiel-Funktion wird aus dem Netzwerkthread aufgerufen.
 ## Sicherheit
 
 - Server prüft jedes Paket: Länge, Magie, Version, Token (Sitzung an IP:Port gebunden), Sequenznummer, endliche Werte im erlaubten Bereich, Namen.
