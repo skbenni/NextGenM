@@ -49,6 +49,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <machine/reg.h>
 #include <errno.h>
 #include <pthread.h>
@@ -900,13 +901,27 @@ static int handle(int fd, char *line) {
     return 1;
 }
 
-/* One thread per client; commands of all clients run one at a time. */
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+/* One thread per client; commands of all clients run one at a time.
+ * The mutex is initialised in main (no static initialiser on the PS5). */
+static pthread_mutex_t g_lock;
+
+/* Small log for diagnosis, readable over FTP: /data/nextgenm/probe.log */
+static void plog(const char *fmt, ...) {
+    FILE *f = fopen("/data/nextgenm/probe.log", "a");
+    va_list ap;
+    if (!f) return;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
 
 static void *client_thread(void *arg) {
     int fd = (int)(intptr_t)arg, r = 1;
     char *line = malloc(MAX_LINE);
     struct timeval tv = {30, 0};
+    plog("client %d: thread start", fd);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)); /* dead PC must not block us */
     pthread_mutex_lock(&g_lock);
     g_fd = fd;
@@ -920,6 +935,7 @@ static void *client_thread(void *arg) {
         pthread_mutex_unlock(&g_lock);
         if (r <= 0) break;
     }
+    plog("client %d: closed (%d)", fd, r);
     free(line);
     close(fd);
     if (r == 0) exit(0);
@@ -931,6 +947,9 @@ int main(void) {
     int srv, one = 1;
 
     signal(SIGPIPE, SIG_IGN);
+    mkdir("/data/nextgenm", 0777);
+    plog("ngm-probe 2 start, pid %d", (int)getpid());
+    if (pthread_mutex_init(&g_lock, NULL) != 0) { plog("mutex init failed"); return 1; }
     g_chunk = malloc(CHUNK);
     if (!g_chunk) return 1;
     srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -947,13 +966,19 @@ int main(void) {
     printf("[ngm-probe] läuft auf Port %d\n", PROBE_PORT);
     for (;;) {
         pthread_t th;
-        int fd = accept(srv, NULL, NULL);
+        pthread_attr_t at;
+        int fd = accept(srv, NULL, NULL), e;
         if (fd < 0) continue;
+        plog("accept %d", fd);
         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-        if (pthread_create(&th, NULL, client_thread, (void *)(intptr_t)fd) != 0) {
-            close(fd);
-            continue;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 1u << 20);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        e = pthread_create(&th, &at, client_thread, (void *)(intptr_t)fd);
+        pthread_attr_destroy(&at);
+        if (e != 0) {
+            plog("pthread_create failed (%d), serving inline", e);
+            client_thread((void *)(intptr_t)fd);
         }
-        pthread_detach(th);
     }
 }
