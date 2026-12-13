@@ -24,7 +24,7 @@ Was im Spiel aktuell möglich sein soll: Server beitreten und die anderen Spiele
 ## Server installieren (Ubuntu / Debian)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/testaccount2109/NextGenM/main/deploy/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install.sh | sudo bash
 ```
 
 Das Skript installiert `ngm-server` nach `/opt/nextgenm`, legt `/etc/nextgenm/server.toml` an, richtet den systemd-Dienst `nextgenm` ein und öffnet UDP-Port **27450** in `ufw` (falls aktiv). Gibt es noch kein Release, baut es aus dem Quellcode.

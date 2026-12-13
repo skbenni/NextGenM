@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # NextGenM Server – Installation auf Ubuntu/Debian (systemd).
 #
-#   curl -fsSL https://raw.githubusercontent.com/testaccount2109/NextGenM/main/deploy/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install.sh | sudo bash
 #
 # oder aus einem geklonten Repo:  sudo ./deploy/install.sh
 #
@@ -10,7 +10,7 @@
 #   NGM_FROM_SOURCE=1    aus dem Quellcode bauen (installiert Rust, falls nötig)
 set -euo pipefail
 
-REPO="testaccount2109/NextGenM"
+REPO="skbenni/NextGenM"
 PREFIX=/opt/nextgenm
 CONF_DIR=/etc/nextgenm
 SERVICE=/etc/systemd/system/nextgenm.service

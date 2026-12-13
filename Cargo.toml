@@ -6,4 +6,4 @@ members = ["protocol", "server"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/testaccount2109/NextGenM"
+repository = "https://github.com/skbenni/NextGenM"

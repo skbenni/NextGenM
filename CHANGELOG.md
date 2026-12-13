@@ -32,5 +32,5 @@ Erstes Fundament: Server, Protokoll und Client-Kern.
 - Der PS5-Payload wurde noch nicht mit dem SDK gebaut und nicht auf einer Konsole ausgeführt.
 - Keine Verschlüsselung (geplant für Protokoll v2).
 
-[Unreleased]: https://github.com/testaccount2109/NextGenM/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/testaccount2109/NextGenM/releases/tag/v0.1.0
+[Unreleased]: https://github.com/skbenni/NextGenM/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/skbenni/NextGenM/releases/tag/v0.1.0
