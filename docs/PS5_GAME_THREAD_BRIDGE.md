@@ -2,9 +2,15 @@
 
 ## Status
 
-This document defines the integration contract for the PS5 command queue. The
-queue implementation exists, but no GTA VI game-thread hook or command consumer
-is implemented. No remote entity is created by the current PS5 port.
+The bounded SPSC command queue and a first spawn request/acknowledgement
+bridge are implemented. The bridge is host-testable and is included in both
+the PS5 payload source list and the CMake host-test target.
+
+The bridge currently supports SPAWN lifecycle states **IDLE**, **QUEUED**,
+**READY**, and **FAILED**. The consumer takes a command and reports completion
+with the command's player ID and generation. A separate RUNNING state,
+DESPAWN lifecycle, and GTA VI game-thread hook are not implemented. No remote
+entity is created by the current PS5 port.
 
 ## Existing callback contract
 
@@ -16,70 +22,56 @@ is implemented. No remote entity is created by the current PS5 port.
 - While that flag is false, the core may call `remote_spawn` again on later
   snapshots.
 
-Therefore, a callback must never return success merely because a SPAWN command
-was copied into the queue. Doing so makes the core send UPDATE commands for an
-entity that does not exist yet.
+The bridge's `ps5_game_bridge_request_spawn` follows that contract: it returns
+`NGM_ERR_UNIMPLEMENTED` while a request is pending, and `NGM_OK` only after
+the consumer acknowledges success. Queue insertion alone is never reported as
+a successful spawn.
 
-## Required asynchronous handshake
+## Implemented handshake
 
-The bridge must maintain one lifecycle record per remote player ID, with states:
+1. **IDLE** – no spawn is pending.
+2. **QUEUED** – one SPAWN command has been published.
+3. **READY** – the consumer acknowledged successful creation.
+4. **FAILED** – creation or queue insertion failed; a later callback may retry.
 
-1. **IDLE** – no spawn is pending and no entity is known to exist.
-2. **QUEUED** – exactly one SPAWN command has been published.
-3. **RUNNING** – the game-thread consumer has taken the command and is executing
-   the game-specific creation operation.
-4. **READY** – the consumer confirms that a valid entity exists.
-5. **FAILED** – creation failed; the next callback may retry.
-6. **DESPAWN_QUEUED** – removal has been requested and must not be lost.
+Duplicate requests while QUEUED do not enqueue another command. A failed
+attempt gets a new 32-bit generation. The completion API checks both player ID
+and generation, rejecting stale acknowledgements from an earlier lifecycle.
+Queue-full returns `NGM_ERR_SPACE` and leaves the slot retryable.
 
-Callback behavior:
+Consumer integration:
 
-- IDLE: enqueue one SPAWN; transition to QUEUED; return non-zero.
-- QUEUED/RUNNING: do not enqueue a duplicate; return non-zero.
-- READY: return zero. The core can now mark the player as spawned.
-- FAILED: enqueue a new attempt if capacity permits; transition to QUEUED;
-  return non-zero.
-- Despawn: publish a removal request and retire the lifecycle record only after
-  the consumer has processed it, or use a separately guaranteed removal path.
-
-Consumer behavior:
-
-- Pop commands only from the verified game-thread context.
-- Perform all game entity operations there, never in the network/payload context.
-- Publish completion status only after the operation has actually succeeded or
-  failed.
-- Reject stale completions using a generation/token, not only the 16-bit player
-  ID. A player may leave and a new session may reuse an ID while an old command
-  is still in flight.
+- `ps5_game_bridge_take_command` dequeues a command.
+- The eventual game-thread consumer must perform the actual game operation.
+- It must call `ps5_game_bridge_complete_spawn` only after it knows whether
+  creation really succeeded.
+- The bridge itself does not call game functions and does not prove that the
+  caller is on GTA VI's game thread.
 
 ## Concurrency requirements
 
-- The current queue is SPSC: exactly one producer and one consumer.
+- The queue is SPSC: exactly one producer and one consumer.
 - The current payload loop is single-threaded and calls the menu/client update
   synchronously. A future network worker must not silently become a second
   producer.
-- Lifecycle status shared between producer and consumer needs explicit
-  acquire/release atomic access or a message-based acknowledgement path.
-- Queue-full behavior must be explicit. SPAWN may be retried on a later
-  snapshot; DESPAWN must not be silently discarded. UPDATE commands may be
-  coalesced to the newest state rather than consuming unbounded queue capacity.
+- Slot status, player ID, and generation use acquire/release or atomic accesses.
 - Queue initialization and teardown must happen only when neither side is
   accessing it.
+- READY slots currently remain allocated. A lifecycle-safe DESPAWN/retire path
+  is required before supporting player-ID reuse across many join/leave cycles.
 
-## Integration gate
+## Remaining integration gates
 
-Do not connect this bridge to real game calls until all of the following are
-true:
+- Implement and test DESPAWN, slot retirement, leave-before-spawn, and stale
+  command cancellation.
+- Add an explicit RUNNING/processing state if the game consumer needs it.
+- Identify a GTA VI main/game-thread hook for a supported build and verify its
+  thread identity at runtime.
+- Drain a bounded number of commands per frame from that verified hook.
+- Store and validate real entity handles; handle entity invalidation.
+- Connect the bridge to the PS5 `ngm_game_api` callbacks only after the above
+  lifecycle semantics are complete.
+- Complete host tests, the PS5 SDK build, and an in-game smoke test.
 
-- A GTA VI main/game-thread hook is identified for a supported build.
-- The hook's thread identity is verified at runtime.
-- The consumer is invoked from that hook and drains a bounded number of
-  commands per frame.
-- Spawn success means a real entity handle was created and stored.
-- Update/despawn validate the stored handle and handle entity invalidation.
-- Host tests cover duplicate spawn requests, delayed acknowledgement, failure
-  and retry, stale acknowledgements, queue-full behavior, and leave-before-spawn.
-- The PS5 SDK build and an in-game smoke test are completed.
-
-Until then, the queue is infrastructure only. It is not evidence that remote
-players can already be spawned or moved in GTA VI.
+Until those gates are met, this is asynchronous spawn infrastructure only. It
+does not mean remote players can already be spawned or moved in GTA VI.
