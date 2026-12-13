@@ -4,6 +4,9 @@
 
 #include "ngm_menu.h"
 
+/* Game version of the running GTA VI (e.g. 1002001), 0 if not found/unsupported. */
+uint32_t ps5_game_version(void);
+
 /* Fills the ngm_game_api table with the PS5 implementation. */
 void ps5_game_api(ngm_game_api *api);
 

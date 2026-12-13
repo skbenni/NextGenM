@@ -20,10 +20,6 @@
 #define NGM_AUTOCONNECT_FILE NGM_DATA_DIR "/autoconnect.txt"
 #define NGM_NAME_FILE NGM_DATA_DIR "/name.txt"
 
-/* Game build this port was made for (0 = not pinned yet). */
-#ifndef NGM_PS5_GAME_VERSION
-#define NGM_PS5_GAME_VERSION 0
-#endif
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -55,7 +51,7 @@ int main(void) {
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.platform = NGM_PLATFORM_PS5;
-    cfg.game_version = NGM_PS5_GAME_VERSION;
+    cfg.game_version = ps5_game_version(); /* 0 if the game is not running yet */
     read_line(NGM_NAME_FILE, cfg.name, sizeof(cfg.name));
     if (!ngm_name_is_valid(cfg.name)) snprintf(cfg.name, sizeof(cfg.name), "PS5-Spieler");
 
