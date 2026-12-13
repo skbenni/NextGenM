@@ -148,7 +148,8 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
     (void)s;
     /* TODO(game): create a ped for this player (on the game thread). */
     printf("[NextGenM] spawn #%u %s (%s) – Spiel-Hook fehlt noch\n", id, name, ngm_platform_name(platform));
-    return 0; /* report success so the core does not retry every tick */
+    /* Do not report success until an actual in-game entity exists. */
+    return NGM_ERR_UNIMPLEMENTED;
 }
 
 static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s) {
