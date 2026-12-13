@@ -1,0 +1,25 @@
+# NextGenM Server – Konfiguration
+# Alle Felder sind optional; fehlende Felder nutzen die hier gezeigten Standardwerte.
+
+# Adresse und UDP-Port. "0.0.0.0" = alle IPv4-Adressen, "::" = IPv6 (je nach System auch IPv4).
+bind = "0.0.0.0"
+port = 27450
+
+# Wird in der Serverliste im Spiel angezeigt.
+name = "NextGenM Server"
+description = "Ein NextGenM-Server"
+
+max_players = 32
+
+# Positions-Updates pro Sekunde an jeden Spieler (1–60).
+tick_rate = 20
+
+# Sekunden ohne Lebenszeichen, bis ein Spieler entfernt wird.
+timeout_secs = 10
+
+# Benötigte Spielversion (0 = jede). Verhindert, dass Spieler mit
+# unterschiedlichen Spielständen/Patches in derselben Welt landen.
+game_version = 0
+
+# Welche Plattformen beitreten dürfen: "ps5", "xbox", "pc".
+allowed_platforms = ["ps5", "xbox", "pc"]

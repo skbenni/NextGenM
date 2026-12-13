@@ -1,0 +1,36 @@
+# Changelog
+
+Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen nach [Semantic Versioning](https://semver.org/lang/de/).
+Änderungen am Netzwerkformat erhöhen zusätzlich die Protokollversion (siehe `docs/PROTOCOL.md`).
+
+## [Unreleased]
+
+## [0.1.0] – 2026-12-13
+
+Erstes Fundament: Server, Protokoll und Client-Kern.
+
+### Hinzugefügt
+- **Protokoll v1** (UDP, little-endian, max. 1200 Byte/Paket) mit Plattform-Feld (PS5, Xbox Series, PC) für späteres Crossplay; Spezifikation in `docs/PROTOCOL.md`.
+- **Rust-Crate `ngm-protocol`**: Kodieren/Dekodieren aller Pakete, Grenzen, Namens- und Wertprüfung.
+- **Server `ngm-server`**:
+  - Beitreten mit Session-Token, Wiederholung verlorener WELCOME-Pakete, Ablehnung mit Grund (voll, Version, Plattform, Name).
+  - Positionsabgleich mit einstellbarer Tickrate (Standard 20/s), aufgeteilt auf mehrere Pakete bei vielen Spielern.
+  - Spielerliste (ROSTER) bei Beitritt und alle 2 s, Austritt/Timeout-Meldungen.
+  - Serverlisten-Abfrage (QUERY/INFO): Name, Beschreibung, Spieler, Ping, Plattformen.
+  - Schutz: Token + Adressbindung, Sequenznummern, Wertebereiche, Ratenbegrenzung unauthentifizierter Pakete.
+  - TOML-Konfiguration mit Prüfung, sauberes Beenden (Spieler werden informiert), Logs ohne Farbcodes unter systemd.
+- **Ubuntu-Installation** `deploy/install.sh` (Release-Download mit SHA-256-Prüfung oder Bau aus Quellcode), gehärteter systemd-Dienst, ufw-Regel; `Dockerfile`.
+- **C-Client-Kern** (`client/core`, C99): Protokoll, nicht-blockierendes UDP (POSIX/Winsock, IPv4/IPv6, DNS), Sitzungs-Client mit Mitspieler-Verwaltung, Serverliste (IP oder Domain, speichern/laden, Status-Abfrage), Menü-Logik „Online Modus“.
+- **Spiel-Schnittstelle** `ngm_game.h` – die einzige Stelle, die pro Plattform implementiert werden muss.
+- **PS5-Payload-Gerüst** (`client/platforms/ps5`): Netzwerk-Thread, `/data/nextgenm/`-Konfiguration, Auto-Connect zum Testen; Spiel-Hooks als sichere Platzhalter.
+- **Desktop-Simulator** `ngm-sim` (query/join/menu) als Testclient und Referenz-Implementierung.
+- **Tests**: Rust-Unit- und UDP-Integrationstests, C-Unit-Tests, Interop-Test (Rust-Server + C-Clients mit PS5- und PC-Kennung).
+- **CI** (GitHub Actions, Ubuntu): Format, Clippy, Tests, Interop, PS5-Syntaxprüfung, shellcheck. **Release-Workflow** für Linux x86_64 und ARM64.
+
+### Bekannte Einschränkungen
+- Die PS5-Spiel-Hooks (Menüeintrag, Spielerposition, Mitspieler-Figuren) fehlen noch – dafür werden Adressen der konkreten Spielversion benötigt.
+- Der PS5-Payload wurde noch nicht mit dem SDK gebaut und nicht auf einer Konsole ausgeführt.
+- Keine Verschlüsselung (geplant für Protokoll v2).
+
+[Unreleased]: https://github.com/testaccount2109/NextGenM/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/testaccount2109/NextGenM/releases/tag/v0.1.0

@@ -1,0 +1,8 @@
+[package]
+name = "ngm-protocol"
+description = "NextGenM network protocol (encode/decode)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

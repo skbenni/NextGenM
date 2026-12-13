@@ -1,0 +1,30 @@
+[Unit]
+Description=NextGenM Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nextgenm
+Group=nextgenm
+ExecStart=/opt/nextgenm/ngm-server --config /etc/nextgenm/server.toml
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

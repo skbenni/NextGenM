@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust – Format
+        run: cargo fmt --all -- --check
+      - name: Rust – Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Rust – Tests
+        run: cargo test --all
+      - name: Server bauen
+        run: cargo build --release -p ngm-server
+
+      - name: C-Client bauen
+        run: |
+          cmake -S client -B client/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Werror"
+          cmake --build client/build
+      - name: C-Client – Tests
+        run: ctest --test-dir client/build --output-on-failure
+
+      - name: Interop – Rust-Server + C-Clients (PS5 + PC)
+        run: scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim
+
+      - name: PS5-Quellen – Syntaxprüfung (Host-Compiler)
+        run: gcc -std=c99 -D_DEFAULT_SOURCE -Wall -Werror -fsyntax-only -Iclient/core/include client/platforms/ps5/*.c
+
+      - name: Installationsskript prüfen
+        run: shellcheck deploy/install.sh scripts/interop-test.sh

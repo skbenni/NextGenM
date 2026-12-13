@@ -1,0 +1,6 @@
+/target
+/client/build
+*.o
+*.exe
+*.elf
+/server/data
