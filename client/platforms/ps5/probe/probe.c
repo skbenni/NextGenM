@@ -26,6 +26,8 @@
  *                              + 8 float args -> "OK rax xmm0"; times out after 10 s
  *   syscall <pid> <nr> [a1..a6] [@tid] system call inside the process -> "OK rax"
  *   alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> "OK addr"
+ *   bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,
+ *                              backtrace and stack bytes of that thread, then continue
  *   notify <text>              on-screen notification
  *   scan <pid> <lo> <hi>       new float scan over RW memory, value in [lo,hi], |v| >= 1
  *   vscan <pid> <lo> <hi> [w]  new vector scan: 16-byte aligned x,y in [lo,hi] (|x|,|y| >= 1),
@@ -89,6 +91,8 @@
     "                            + 8 float args -> \"OK rax xmm0\"; times out after 10 s\n" \
     " syscall <pid> <nr> [a1..a6] [@tid] system call inside the process -> \"OK rax\"\n" \
     " alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> \"OK addr\"\n" \
+    " bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,\n" \
+    "                              backtrace and stack bytes of that thread, then continue\n" \
     " notify <text>              on-screen notification\n" \
     " scan <pid> <lo> <hi>       new float scan over RW memory, value in [lo,hi], |v| >= 1\n" \
     " vscan <pid> <lo> <hi> [w]  new vector scan: 16-byte aligned x,y in [lo,hi] (|x|,|y| >= 1),\n" \
@@ -804,6 +808,97 @@ static void cmd_regs(pid_t pid, lwpid_t want) {
     out("END\n");
 }
 
+/* Breakpoint: waits until any thread executes <addr>, then reports that
+ * thread's registers, a frame-pointer backtrace and the top of its stack,
+ * restores the code and lets the game continue. Only one hit is caught. */
+static void cmd_bp(pid_t pid, uint64_t addr, uint64_t timeout_ms, size_t stack_bytes) {
+    uint8_t orig, cc = 0xCC;
+    uint64_t page = addr & ~(uint64_t)0x3FFF, t0;
+    int prot = 4, st, hit = 0, err = 0;
+    size_t n, i;
+    struct reg r;
+    lwpid_t tid = 0;
+    region *m = get_maps(pid, &n);
+    if (!m) { out("ERR vmmap %d\n", errno); return; }
+    for (i = 0; i < n; i++)
+        if (addr >= m[i].start && addr < m[i].end) prot = m[i].prot;
+    free(m);
+    if (stack_bytes > 0x2000) stack_bytes = 0x2000;
+    if (proc_read(pid, addr, &orig, 1) != 0) { out("ERR read\n"); return; }
+    if (orig == 0xCC) { out("ERR already int3\n"); return; }
+    if (pt_attach(pid) != 0) { out("ERR attach %d\n", errno); return; }
+    if (kernel_mprotect(pid, (intptr_t)page, 0x4000, 7) != 0 || kernel_proc_copyin(pid, &cc, (intptr_t)addr, 1) != 0) {
+        kernel_mprotect(pid, (intptr_t)page, 0x4000, prot);
+        pt_detach(pid);
+        out("ERR cannot patch code\n");
+        return;
+    }
+    if (sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) != 0) err = 1;
+    t0 = ms_now();
+    while (!err && !hit) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w < 0 && errno != EINTR) { err = 2; break; }
+        if (w == pid && (WIFEXITED(st) || WIFSIGNALED(st))) { out("ERR process died\n"); return; }
+        if (w == pid && WIFSTOPPED(st)) {
+            struct ptrace_lwpinfo li;
+            if (sys_ptrace(PT_LWPINFO, pid, (caddr_t)&li, sizeof(li)) == 0 &&
+                sys_ptrace(PT_GETREGS, li.pl_lwpid, (caddr_t)&r, 0) == 0 && WSTOPSIG(st) == SIGTRAP &&
+                (uint64_t)r.r_rip == addr + 1) {
+                tid = li.pl_lwpid;
+                hit = 1;
+                break;
+            }
+            sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, WSTOPSIG(st) == SIGSTOP ? 0 : WSTOPSIG(st));
+            continue;
+        }
+        if (ms_now() - t0 > timeout_ms) {
+            kill(pid, SIGSTOP);
+            waitpid(pid, &st, 0);
+            break;
+        }
+        usleep(500);
+    }
+    /* the process is stopped here (hit, timeout or error): undo the patch */
+    kernel_proc_copyin(pid, &orig, (intptr_t)addr, 1);
+    kernel_mprotect(pid, (intptr_t)page, 0x4000, prot);
+    if (hit) {
+        uint64_t rbp = (uint64_t)r.r_rbp, stk[0x400];
+        int k;
+        r.r_rip = (register_t)addr; /* re-execute the original instruction */
+        sys_ptrace(PT_SETREGS, tid, (caddr_t)&r, 0);
+        out("hit tid %d\n", (int)tid);
+        out("rip %llx rsp %llx rbp %llx\n", (unsigned long long)addr, (unsigned long long)r.r_rsp,
+            (unsigned long long)r.r_rbp);
+        out("rdi %llx rsi %llx rdx %llx rcx %llx r8 %llx r9 %llx\n", (unsigned long long)r.r_rdi,
+            (unsigned long long)r.r_rsi, (unsigned long long)r.r_rdx, (unsigned long long)r.r_rcx,
+            (unsigned long long)r.r_r8, (unsigned long long)r.r_r9);
+        out("rax %llx rbx %llx r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx\n",
+            (unsigned long long)r.r_rax, (unsigned long long)r.r_rbx, (unsigned long long)r.r_r10,
+            (unsigned long long)r.r_r11, (unsigned long long)r.r_r12, (unsigned long long)r.r_r13,
+            (unsigned long long)r.r_r14, (unsigned long long)r.r_r15);
+        /* at function entry the return address is at [rsp]; then follow rbp */
+        {
+            uint64_t ret = 0;
+            proc_read(pid, (uint64_t)r.r_rsp, &ret, 8);
+            out("bt %llx\n", (unsigned long long)ret);
+        }
+        for (k = 0; k < 24 && rbp; k++) {
+            uint64_t fr[2];
+            if (proc_read(pid, rbp, fr, 16) != 0) break;
+            out("bt %llx\n", (unsigned long long)fr[1]);
+            if (fr[0] <= rbp) break;
+            rbp = fr[0];
+        }
+        if (stack_bytes && proc_read(pid, (uint64_t)r.r_rsp, stk, stack_bytes) == 0)
+            for (k = 0; k < (int)(stack_bytes / 8); k++)
+                out("stk +%03x %llx\n", k * 8, (unsigned long long)stk[k]);
+    }
+    pt_detach(pid);
+    if (hit) out("END\n");
+    else if (err) out("ERR continue/wait %d\n", err);
+    else out("ERR timeout (no hit)\n");
+}
+
 typedef struct notify_request {
     char useless[45];
     char message[3075];
@@ -890,6 +985,8 @@ static int handle(int fd, char *line) {
     else if (!strcmp(cmd, "syscall") && argc >= 3) cmd_syscall(pid, (long)parse_num(argv[2]), argc - 3, argv + 3);
     else if (!strcmp(cmd, "alloc") && argc >= 3)
         cmd_alloc(pid, (size_t)parse_num(argv[2]), argc >= 4 ? (int)parse_num(argv[3]) : PROT_READ | PROT_WRITE);
+    else if (!strcmp(cmd, "bp") && argc >= 3)
+        cmd_bp(pid, parse_hex(argv[2]), argc >= 4 ? parse_num(argv[3]) : 30000, argc >= 5 ? (size_t)parse_num(argv[4]) : 0x100);
     else if (!strcmp(cmd, "notify")) cmd_notify(rest ? rest : "");
     else if (!strcmp(cmd, "scan") && argc >= 4) cmd_scan(pid, strtof(argv[2], NULL), strtof(argv[3], NULL));
     else if (!strcmp(cmd, "vscan") && argc >= 4)
