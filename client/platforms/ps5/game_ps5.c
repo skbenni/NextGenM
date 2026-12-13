@@ -17,8 +17,10 @@
  *   5. hooks            – add an "Online Modus" item to the main menu, draw
  *                         ngm_menu_view, forward buttons, open the system
  *                         keyboard for the server address.
- * Game calls must run on the game's main thread. The network thread
- * (main.c) must only queue work; see the TODO in ps5_game_poll. */
+ * Game calls must run on the game's main thread. CURRENT STATUS: main.c
+ * currently calls ngm_menu_update() and the game API callbacks synchronously
+ * from the same payload loop. No game-thread queue or GTA VI hook exists yet.
+ * Do not add real game calls until that handoff is implemented and verified. */
 #include "game_ps5.h"
 #include "gta6_offsets.h"
 
