@@ -500,38 +500,6 @@ static void cmd_find(pid_t pid, uint64_t lo, uint64_t hi, const char *pat) {
     out("END\n");
 }
 
-/* Threads of a process; returns count, tids in out_tids (up to cap). */
-static int get_threads(pid_t pid, lwpid_t *tids, char (*names)[24], int cap) {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, pid};
-    size_t len = 0;
-    char *buf, *p;
-    int cnt = 0;
-    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return -1;
-    len = len * 4 / 3;
-    buf = malloc(len);
-    if (!buf) return -1;
-    if (sysctl(mib, 4, buf, &len, NULL, 0) != 0) { free(buf); return -1; }
-    for (p = buf; p < buf + len && cnt < cap;) {
-        struct kinfo_proc *ki = (struct kinfo_proc *)p;
-        if (ki->ki_structsize <= 0) break;
-        tids[cnt] = ki->ki_tid;
-        if (names) snprintf(names[cnt], 24, "%s", ki->ki_tdname);
-        cnt++;
-        p += ki->ki_structsize;
-    }
-    free(buf);
-    return cnt;
-}
-
-static void cmd_threads(pid_t pid) {
-    static lwpid_t tids[1024];
-    static char names[1024][24];
-    int n = get_threads(pid, tids, names, 1024), i;
-    if (n < 0) { out("ERR sysctl %d\n", errno); return; }
-    for (i = 0; i < n; i++) out("%d %s\n", (int)tids[i], names[i]);
-    out("END\n");
-}
-
 /* ptrace needs a debugger auth id on the PS5; it is set only for the call. */
 static int sys_ptrace(int req, pid_t pid, caddr_t addr, int data) {
     pid_t me = getpid();
@@ -554,12 +522,46 @@ static int pt_attach(pid_t pid) {
 
 static void pt_detach(pid_t pid) { sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0); }
 
-/* Default thread for calls: the first (main) thread of the process. */
-static lwpid_t pick_tid(pid_t pid, lwpid_t want) {
-    lwpid_t tids[1];
-    if (want > 0) return want;
-    return get_threads(pid, tids, NULL, 1) >= 1 ? tids[0] : (lwpid_t)pid;
+/* Threads of an attached process (sysctl has no thread list on the PS5). */
+static int get_threads(pid_t pid, lwpid_t *tids, int cap) {
+    int n = sys_ptrace(PT_GETNUMLWPS, pid, NULL, 0);
+    if (n <= 0) return -1;
+    if (n > cap) n = cap;
+    return sys_ptrace(PT_GETLWPLIST, pid, (caddr_t)tids, n);
 }
+
+static void cmd_threads(pid_t pid) {
+    static lwpid_t tids[2048];
+    static char names[2048][24];
+    int n, i;
+    if (pt_attach(pid) != 0) { out("ERR attach %d\n", errno); return; }
+    n = get_threads(pid, tids, 2048);
+    for (i = 0; i < n; i++) {
+        struct ptrace_lwpinfo li;
+        names[i][0] = 0;
+        if (sys_ptrace(PT_LWPINFO, tids[i], (caddr_t)&li, sizeof(li)) == 0)
+            snprintf(names[i], sizeof(names[i]), "%s", li.pl_tdname);
+    }
+    pt_detach(pid);
+    if (n < 0) { out("ERR lwplist %d\n", errno); return; }
+    for (i = 0; i < n; i++) out("%d %s\n", (int)tids[i], names[i][0] ? names[i] : "-");
+    out("END\n");
+}
+
+/* Default thread for calls: the process's main thread (lowest thread id).
+ * The process must be attached. */
+static lwpid_t pick_tid(pid_t pid, lwpid_t want) {
+    static lwpid_t tids[2048];
+    lwpid_t best = 0;
+    int n, i;
+    if (want > 0) return want;
+    n = get_threads(pid, tids, 2048);
+    for (i = 0; i < n; i++)
+        if (!best || tids[i] < best) best = tids[i];
+    return best ? best : (lwpid_t)pid;
+}
+
+
 
 static uint64_t ms_now(void) {
     struct timespec ts;
