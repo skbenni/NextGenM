@@ -39,3 +39,27 @@ jobs:
 
       - name: Installationsskript prüfen
         run: shellcheck deploy/install.sh scripts/interop-test.sh
+
+  ps5-payloads:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Werkzeuge
+        run: sudo apt-get update -q && sudo apt-get install -yq clang-18 lld-18
+      - name: ps5-payload-sdk holen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.50 -R ps5-payload-dev/sdk -p ps5-payload-sdk.zip -D /tmp
+          unzip -q /tmp/ps5-payload-sdk.zip -d /opt
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
+      - name: Payloads bauen
+        run: |
+          make -C client/platforms/ps5
+          make -C client/platforms/ps5/probe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-payloads
+          path: |
+            client/platforms/ps5/nextgenm.elf
+            client/platforms/ps5/probe/ngm-probe.elf

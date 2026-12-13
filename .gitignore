@@ -4,3 +4,6 @@
 *.exe
 *.elf
 /server/data
+# Game memory dumps must never be committed
+*.dump
+/dumps
