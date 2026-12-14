@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Run again for an existing tag: Actions → Release → Run workflow, pick the tag.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -93,4 +95,11 @@ jobs:
             echo
             echo "${notes:-See CHANGELOG.md}"
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --title "NextGenM $GITHUB_REF_NAME" --notes-file notes.md
+          # A release made by hand for this tag (e.g. on github.com) gets the
+          # files and notes too, instead of failing.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "NextGenM $GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "NextGenM $GITHUB_REF_NAME" --notes-file notes.md
+          fi
