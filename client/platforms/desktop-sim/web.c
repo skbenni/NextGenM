@@ -413,7 +413,8 @@ static void serve(web_sock s, int loopback_only) {
         req[len] = 0;
         body = strstr(req, "\r\n\r\n");
         if (body) {
-            body[2] = 0; /* end of the head, keeps the last header's "\r\n" */
+            /* header() stops at the blank line: the head is cut only after the loop,
+               so a body arriving in a later recv() still finds it */
             header(req, "Content-Length", value, sizeof(value));
             want = (size_t)(body + 4 - req) + (size_t)strtoul(value, NULL, 10);
             if (want > MAX_REQUEST) { respond(s, 400, "text/plain", "too big", 7); return; }
@@ -421,6 +422,7 @@ static void serve(web_sock s, int loopback_only) {
         }
         if (len >= MAX_REQUEST) { respond(s, 400, "text/plain", "too big", 7); return; }
     }
+    body[2] = 0; /* end of the head, keeps the last header's "\r\n" */
     body += 4;
     req[want] = 0;
     post = !strncmp(req, "POST ", 5);
