@@ -46,6 +46,14 @@ struct ngm_script {
 static const char PRELUDE[] =
     "local native = __ngm\n"
     "__ngm = nil\n"
+    /* text only: Lua does not check bytecode, so a bytecode chunk could reach any memory */
+    "local raw_load, raw_pcall, raw_xpcall, raw_resume = load, pcall, xpcall, coroutine.resume\n"
+    "function load(chunk, name, mode, env) return raw_load(chunk, name, 't', env) end\n"
+    /* the time budget's error must not be caught, or a loop around pcall runs forever */
+    "local function pass(ok, ...) if not ok and native.timed_out() then error((...), 0) end return ok, ... end\n"
+    "function pcall(...) return pass(raw_pcall(...)) end\n"
+    "function xpcall(...) return pass(raw_xpcall(...)) end\n"
+    "coroutine.resume = function(...) return pass(raw_resume(...)) end\n"
     "local handlers, net_events, threads = {}, {}, {}\n"
     "local now_ms, cancelled = 0, false\n"
     "local function report(where, err) print(('error in %s: %s'):format(where, tostring(err))) end\n"
@@ -388,6 +396,12 @@ static int n_print(lua_State *L) {
     return 0;
 }
 
+static int n_timed_out(lua_State *L) {
+    ngm_script *s = state_of(L)->host;
+    lua_pushboolean(L, s->armed && clock() > s->deadline);
+    return 1;
+}
+
 static int n_traceback(lua_State *L) {
     const char *msg = luaL_tolstring(L, 1, NULL);
     luaL_traceback(L, L, msg, 1);
@@ -673,6 +687,7 @@ static const luaL_Reg NATIVE[] = {
     {"trigger_server", n_trigger_server},
     {"trigger_local", n_trigger_local},
     {"traceback", n_traceback},
+    {"timed_out", n_timed_out},
     {NULL, NULL}};
 
 /* ------------------------------------------------------------ host */

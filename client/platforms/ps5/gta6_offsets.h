@@ -46,6 +46,10 @@ typedef struct gta6_offsets {
         uint64_t set_heading;      /* SET_ENTITY_HEADING */
         uint64_t does_exist;       /* DOES_ENTITY_EXIST */
         uint64_t delete_ped;       /* DELETE_PED handler: only to check delete_entity (call at +0x103) */
+        uint64_t jump;             /* TASK_JUMP (optional, with the three below: jump and crouch sync) */
+        uint64_t motion;           /* FORCE_PED_MOTION_STATE */
+        uint64_t is_jumping;       /* IS_PED_JUMPING */
+        uint64_t ped_pool;         /* pointer to the ped pool (entries, stride, count); entry +8 = ped */
     } nat;
     /* Vehicles. Creation request, pool and delete function as used by
      * OpenLeonidaLoader's menu (github.com/bizkut/OpenLeonidaLoader), each
@@ -79,6 +83,17 @@ typedef struct gta6_offsets {
 #define GTA6_NAT_DOES_ENTITY_EXIST 0xD1F0E9882BD42914ull
 #define GTA6_NAT_DELETE_PED 0x066C9A3A33F10EBFull
 #define GTA6_NAT_PLAYER_PED_ID 0x6471F11FF69D8A77ull
+#define GTA6_NAT_TASK_JUMP 0xFB1F984EF51BF79Eull
+#define GTA6_NAT_FORCE_PED_MOTION_STATE 0xB0A8F2350D769A2Full
+#define GTA6_NAT_IS_PED_JUMPING 0xFF5F4068312543A6ull
+/* Motion states: joaat of the name (crouch_idle is a constant in the handler). */
+#define GTA6_MOTION_IDLE 0x9072A713u
+#define GTA6_MOTION_RUN 0xFFF7E7A4u
+#define GTA6_MOTION_CROUCH_IDLE 0x43FB099Eu
+/* A ped's pool entry: collision object +0x850, its height float +0xA8
+   (0.936 standing, 0.618 crouched, measured on Jason). */
+#define GTA6_PED_COLLISION 0x850
+#define GTA6_COLLISION_HEIGHT 0xA8
 #define GTA6_NAT_DELETE_VEHICLE 0x73B58F071DF56F62ull
 #define GTA6_NAT_GET_VEHICLE_PED_IS_USING 0xE5D157829F6B52FEull
 #define GTA6_NAT_GET_SEAT_PED_IS_USING 0xDDD5FF1AB18934A8ull
@@ -99,7 +114,7 @@ static const gta6_offsets GTA6_OFFSETS[] = {
       0x02EF2290ull, 0x009D0100ull, 0x007A4CA0ull, 0x01D08520ull, 0x00A93730ull, 0x00A85DF0ull,
       0x00AB9DA0ull, 0x0D064B30ull, 0x0E961800ull},
      {0x00C962F0ull, 0x02CD2150ull, 0x071308A0ull, 0x07129CD0ull, 0x06F69AE0ull, 0x06F5FA60ull, 0x06F5D230ull,
-      0x07033B20ull},
+      0x07033B20ull, 0x0711A130ull, 0x07043EC0ull, 0x070373F0ull, 0x0C5687E8ull},
      {0x0DC27180ull, 0x071DD370ull, 0x02CCA6B0ull, 0x00ACCC70ull, 0x00422430ull, 0x07192340ull, 0x06EEEB50ull,
       0x06EECD00ull, 0x06EED140ull, 0x06F61090ull, 0x06F61490ull, 0x070D1E10ull, 0x070D6590ull, 0x0719ABF0ull, 0x071A6830ull, 0x0719E720ull,
       {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xEC}}},

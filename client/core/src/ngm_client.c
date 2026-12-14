@@ -98,7 +98,7 @@ struct ngm_client {
     /* resource downloads */
     dl_file *files;
     int nfiles, manifest_done, manifest_open, ready_sent, failed_notice;
-    uint64_t total_bytes;
+    uint64_t total_bytes, refused_bytes; /* refused: over NGM_MAX_DOWNLOAD_BYTES */
     int cur;            /* file being downloaded, -1 = none */
     FILE *fp;
     uint8_t *have;      /* per chunk: 0 = not asked for, 1 = asked for, 2 = here */
@@ -270,7 +270,7 @@ static void dl_reset(ngm_client *c) {
     free(c->files);
     c->files = NULL;
     c->nfiles = c->manifest_done = c->manifest_open = c->ready_sent = c->failed_notice = 0;
-    c->total_bytes = c->bytes_done = 0;
+    c->total_bytes = c->bytes_done = c->refused_bytes = 0;
     c->cur = -1;
 }
 
@@ -1010,6 +1010,11 @@ static void dl_on_entry(ngm_client *c, const ngm_message *m) {
     memcpy(f->sha, m->u.file_entry.sha256, NGM_SHA256_LEN);
     copy_str(f->resource, sizeof(f->resource), m->u.file_entry.resource); /* resource names are short */
     snprintf(f->path, sizeof(f->path), "%s", m->u.file_entry.path);
+    if (f->size > NGM_MAX_DOWNLOAD_BYTES - c->total_bytes) { /* over this client's limit: not stored */
+        f->state = DL_FAILED;
+        c->refused_bytes += f->size;
+        return;
+    }
     c->total_bytes += f->size;
 }
 
@@ -1023,6 +1028,11 @@ static void dl_on_end(ngm_client *c, uint64_t now_ms) {
         ngm_mkdir(c->cfg.cache_dir);
         snprintf(msg, sizeof(msg), "This server has %d files (%.1f MB)", c->nfiles, (double)c->total_bytes / 1048576.0);
         notify(c, msg);
+        if (c->refused_bytes) {
+            snprintf(msg, sizeof(msg), "%.1f MB of server files are over this client's limit of %u MB and are not downloaded",
+                     (double)c->refused_bytes / 1048576.0, NGM_MAX_DOWNLOAD_BYTES >> 20);
+            notify(c, msg);
+        }
     } else if (c->nfiles) {
         notify(c, "This server offers files, but downloads are off on this client");
     }

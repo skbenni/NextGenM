@@ -17,6 +17,7 @@ use hmac::{Hmac, Mac};
 use ngm_protocol::{is_valid_account_name, AUTH_SALT_LEN};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -95,11 +96,20 @@ pub struct AccountStore {
     salt: [u8; AUTH_SALT_LEN],
     next_id: u32,
     accounts: Vec<Account>,
+    /// Wrong passwords per account id: (count, locked until unix time).
+    fails: HashMap<u32, (u32, u64)>,
 }
+
+/// Wrong passwords before an account is locked; the lock starts at
+/// `LOCK_SECS` and doubles with every further wrong password.
+const FREE_TRIES: u32 = 10;
+const LOCK_SECS: u64 = 30;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
     WrongPassword,
+    /// Too many wrong passwords: no logins for a while.
+    Locked,
     Unknown,
     NameTaken,
     InvalidName,
@@ -117,6 +127,7 @@ impl AccountStore {
                             salt,
                             next_id: f.next_id.max(1),
                             accounts: f.accounts,
+                            fails: HashMap::new(),
                         };
                     }
                     tracing::error!(file = %path.display(), "bad salt in the account file");
@@ -133,6 +144,7 @@ impl AccountStore {
             salt: rand::random(),
             next_id: 1,
             accounts: vec![],
+            fails: HashMap::new(),
         };
         s.save();
         s
@@ -193,13 +205,22 @@ impl AccountStore {
         now: u64,
     ) -> Result<&Account, AuthError> {
         let acc = self.find(name).ok_or(AuthError::Unknown)?;
+        let id = acc.id;
+        if self.fails.get(&id).is_some_and(|f| now < f.1) {
+            return Err(AuthError::Locked);
+        }
         let key = unhex::<32>(&acc.key).ok_or(AuthError::WrongPassword)?;
         let want = login_proof(&key, nonce, token);
         // compare without leaking where they differ
         if want.iter().zip(proof).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 {
+            let f = self.fails.entry(id).or_insert((0, 0));
+            f.0 += 1;
+            if f.0 >= FREE_TRIES {
+                f.1 = now + (LOCK_SECS << (f.0 - FREE_TRIES).min(10));
+            }
             return Err(AuthError::WrongPassword);
         }
-        let id = acc.id;
+        self.fails.remove(&id);
         let a = self.accounts.iter_mut().find(|a| a.id == id).unwrap();
         a.last_login = now;
         self.save();
@@ -257,6 +278,31 @@ mod tests {
             hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn wrong_passwords_lock_the_account_for_a_while() {
+        let d = std::env::temp_dir().join(format!("ngm-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let mut s = AccountStore::load(d.join("accounts.json"));
+        let key = account_key("right", &s.salt(), "Benni");
+        s.register("Benni", &key, 1).unwrap();
+        let good = login_proof(&key, &[1; 32], 7);
+        for _ in 0..FREE_TRIES {
+            assert_eq!(
+                s.login("Benni", &[1; 32], 7, &[0; 32], 100).unwrap_err(),
+                AuthError::WrongPassword
+            );
+        }
+        // even the right password waits now
+        assert_eq!(
+            s.login("Benni", &[1; 32], 7, &good, 100).unwrap_err(),
+            AuthError::Locked
+        );
+        assert!(s
+            .login("Benni", &[1; 32], 7, &good, 100 + LOCK_SECS)
+            .is_ok());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

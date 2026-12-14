@@ -32,6 +32,8 @@ const UNAUTH_FETCH_PER_IP_PER_SEC: u32 = 200;
 const MAX_FETCH_QUEUE: usize = 1024;
 /// Script events queued at most per round (TriggerEvent loops).
 const MAX_EVENTS_PER_ROUND: usize = 1000;
+/// Script events one player may send per second (the queue is shared).
+const EVENTS_PER_PLAYER_PER_SEC: u32 = 50;
 
 pub struct Player {
     pub id: u16,
@@ -57,6 +59,8 @@ pub struct Player {
     /// Requested chunks waiting for budget: (file id, offset).
     fetch_queue: VecDeque<(u32, u32)>,
     chat_times: VecDeque<Instant>,
+    /// Script events sent in the current second: (start of the second, count).
+    events_sent: (Instant, u32),
     overflow: bool,
     /// Admin: by identifier in the config, `/login` or the console.
     pub admin: bool,
@@ -445,6 +449,12 @@ impl Lobby {
         let mut out = Vec::new();
         self.tick = self.tick.wrapping_add(1);
 
+        // per-IP counters of the last second only (sender addresses can be faked)
+        let fresh =
+            |e: &mut (Instant, u32)| now.saturating_duration_since(e.0) < Duration::from_secs(1);
+        self.rate.retain(|_, e| fresh(e));
+        self.fetch_rate.retain(|_, e| fresh(e));
+
         let timeout = Duration::from_secs(self.cfg.timeout_secs);
         let expired: Vec<SocketAddr> = self
             .players
@@ -764,6 +774,7 @@ impl Lobby {
             dl_budget: self.dl_per_tick(),
             fetch_queue: VecDeque::new(),
             chat_times: VecDeque::new(),
+            events_sent: (now, 0),
             overflow: false,
             admin: is_admin,
             login_fails: 0,
@@ -857,6 +868,10 @@ impl Lobby {
                 p.auth_fails += 1;
                 let (status, text) = match e {
                     AuthError::WrongPassword => (st::WRONG_PASSWORD, "Wrong password"),
+                    AuthError::Locked => (
+                        st::TOO_MANY_TRIES,
+                        "Too many wrong passwords for this account – try again later",
+                    ),
                     AuthError::Unknown => (
                         st::UNKNOWN_ACCOUNT,
                         "No account with this name – create one",
@@ -1143,6 +1158,17 @@ impl Lobby {
             }
             Message::Event { name: ev, args } => {
                 if self.scripts.is_none() || ev.is_empty() {
+                    return;
+                }
+                let p = self.players.get_mut(&from).unwrap();
+                if now.saturating_duration_since(p.events_sent.0) >= Duration::from_secs(1) {
+                    p.events_sent = (now, 0);
+                }
+                p.events_sent.1 += 1;
+                if p.events_sent.1 > EVENTS_PER_PLAYER_PER_SEC {
+                    if p.events_sent.1 == EVENTS_PER_PLAYER_PER_SEC + 1 {
+                        tracing::warn!(id, "player sends script events too fast: dropped");
+                    }
                     return;
                 }
                 match decode_args(&args) {

@@ -562,6 +562,75 @@ int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float
     return native_call(pid, o, o->nat.set_heading, b, sizeof(b), 3, NULL, 0);
 }
 
+/* Jump and crouch (TASK_JUMP 0x0711A130, TASK_DUCK 0x07119D80, IS_PED_JUMPING
+   0x070373F0, IS_PED_DUCKING 0x07039200): checked once per game process, on
+   first use; without them the rest works as before. */
+static int g_pose_pid = -1, g_pose_bad_pid = -1;
+
+int gta6_pose_ready(int pid, const gta6_offsets *o) {
+    if (g_pose_pid == pid) return 1;
+    if (g_pose_bad_pid == pid || g_nat_pid != pid) return 0;
+    if (native_has_id(pid, o->nat.jump, GTA6_NAT_TASK_JUMP) && native_has_id(pid, o->nat.motion, GTA6_NAT_FORCE_PED_MOTION_STATE) &&
+        native_has_id(pid, o->nat.is_jumping, GTA6_NAT_IS_PED_JUMPING) && rd64(pid, o->nat.ped_pool)) {
+        g_pose_pid = pid;
+        return 1;
+    }
+    g_pose_bad_pid = pid;
+    set_err("jump/crouch natives do not match this game version");
+    return 0;
+}
+
+/* The ped's pool entry, cached per ped (a pool walk reads 180 slots). */
+static struct {
+    uint64_t ped, entry;
+} g_entry[16];
+
+static uint64_t ped_entry(int pid, const gta6_offsets *o, uint64_t ped) {
+    uint64_t pool = rd64(pid, o->nat.ped_pool), ents;
+    uint32_t sc[2]; /* stride, count */
+    unsigned k = (unsigned)(ped >> 6) & 15;
+    if (g_entry[k].ped == ped && rd64(pid, g_entry[k].entry + 8) == ped) return g_entry[k].entry;
+    g_entry[k].ped = 0;
+    if (!pool || !(ents = rd64(pid, pool)) || rd(pid, pool + 8, sc, 8) != 0 || sc[0] < 0x10 || sc[1] > 4096) return 0;
+    for (uint32_t i = 0; i < sc[1]; i++) {
+        uint64_t e = ents + (uint64_t)i * sc[0];
+        if (rd64(pid, e + 8) == ped) {
+            g_entry[k].ped = ped;
+            g_entry[k].entry = e;
+            return e;
+        }
+    }
+    return 0;
+}
+
+int gta6_ped_pose(int pid, const gta6_offsets *o, const gta6_ref *r, uint64_t ped, int *jumping, int *ducking) {
+    uint64_t v = 0, e, col; /* IS_PED_JUMPING: ref +0, 8-byte bool result */
+    float h = 0;
+    if (!gta6_pose_ready(pid, o) || native_call(pid, o, o->nat.is_jumping, r->b, 16, 2, &v, 8) != 0) return -1;
+    *jumping = v != 0;
+    /* IS_PED_DUCKING never reports the player's crouch; the collision height does. */
+    if (!(e = ped_entry(pid, o, ped)) || !(col = rd64(pid, e + GTA6_PED_COLLISION)) ||
+        rd(pid, col + GTA6_COLLISION_HEIGHT, &h, 4) != 0 || !(h > 0.3f && h < 1.5f))
+        return set_err("crouch height not found"), -1;
+    *ducking = h < 0.8f;
+    return 0;
+}
+
+int gta6_ped_jump(int pid, const gta6_offsets *o, const gta6_ref *r) {
+    uint8_t a[0x20] = {0}; /* the handler reads only the ref (+0) */
+    if (!gta6_pose_ready(pid, o)) return -1;
+    memcpy(a, r->b, 16);
+    return native_call(pid, o, o->nat.jump, a, sizeof(a), 3, NULL, 0);
+}
+
+int gta6_ped_motion(int pid, const gta6_offsets *o, const gta6_ref *r, uint32_t state) {
+    uint8_t a[0x30] = {0}; /* ref +0, state hash +0x10, then three cells left 0 */
+    if (!gta6_pose_ready(pid, o)) return -1;
+    memcpy(a, r->b, 16);
+    memcpy(a + 0x10, &state, 4);
+    return native_call(pid, o, o->nat.motion, a, sizeof(a), 6, NULL, 0);
+}
+
 int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
     uint64_t ok = 0;
     if (!ped || g_nat_pid != pid) return -1;
@@ -901,6 +970,16 @@ int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
 }
 
 int gta6_vehicles_ready(int pid, const gta6_offsets *o) { (void)pid; (void)o; set_err("PS5 only"); return -1; }
+int gta6_pose_ready(int pid, const gta6_offsets *o) { (void)pid; (void)o; return 0; }
+int gta6_ped_pose(int pid, const gta6_offsets *o, const gta6_ref *r, uint64_t ped, int *jumping, int *ducking) {
+    (void)pid; (void)o; (void)r; (void)ped; *jumping = *ducking = 0;
+    return -1;
+}
+int gta6_ped_jump(int pid, const gta6_offsets *o, const gta6_ref *r) { (void)pid; (void)o; (void)r; return -1; }
+int gta6_ped_motion(int pid, const gta6_offsets *o, const gta6_ref *r, uint32_t state) {
+    (void)pid; (void)o; (void)r; (void)state;
+    return -1;
+}
 uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float heading) {
     (void)pid; (void)o; (void)model; (void)pos; (void)heading;
     return 0;

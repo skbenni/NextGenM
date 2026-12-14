@@ -555,6 +555,19 @@ fn unauthenticated_rate_limit() {
 }
 
 #[test]
+fn rate_counters_of_old_senders_are_forgotten() {
+    let (mut l, now) = lobby(Config::default());
+    let q = Packet::Query { nonce: 1 }.encode().unwrap();
+    for port in 1..200 {
+        let a = SocketAddr::from(([10, 1, (port / 250) as u8, (port % 250) as u8], port));
+        l.handle_datagram(a, &q, now);
+    }
+    assert!(l.rate.len() > 100);
+    l.tick(now + Duration::from_secs(2));
+    assert!(l.rate.is_empty());
+}
+
+#[test]
 fn snapshots_are_chunked() {
     let mut cfg = Config::default();
     cfg.max_players = 100;
@@ -804,6 +817,26 @@ fn modded_server_scripts_and_downloads() {
     let out = l.handle_datagram(addr(1), &ev(2, "playerJoining"), tnow);
     assert!(msgs(&out, addr(1)).is_empty(), "not a net event");
 
+    // a flood of events from one player: only the first per second are run
+    let (_, tf) = join(&mut l, addr(9), "Flood", tnow);
+    let pongs = (0..80u16)
+        .map(|seq| {
+            let pkt = rel(
+                tf,
+                seq,
+                Message::Event {
+                    name: "hello:ping".into(),
+                    args: encode_args(&[Value::Int(1)]).unwrap(),
+                },
+            );
+            msgs(&l.handle_datagram(addr(9), &pkt, tnow), addr(9))
+                .iter()
+                .filter(|m| matches!(m, Message::Event { name, .. } if name == "hello:pong"))
+                .count()
+        })
+        .sum::<usize>();
+    assert_eq!(pongs, EVENTS_PER_PLAYER_PER_SEC as usize);
+
     // chat: cancelled by a script
     let (_, tb) = join(&mut l, addr(2), "Jason", tnow);
     let out = l.handle_datagram(addr(1), &chat(t, 3, "secret"), tnow);
@@ -824,7 +857,7 @@ fn modded_server_scripts_and_downloads() {
     assert!(out
         .iter()
         .any(|(to, p)| *to == addr(1) && matches!(p, Packet::Kick { reason: 2, .. })));
-    assert_eq!(l.player_count(), 1);
+    assert_eq!(l.player_count(), 2); // Jason and Flood
     assert!(msgs(&out, addr(2))
         .iter()
         .any(|m| matches!(m, Message::Chat { text, .. } if text == "Lucia left: Kicked")));

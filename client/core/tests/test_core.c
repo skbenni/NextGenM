@@ -389,6 +389,14 @@ static void test_client_scripts(void) {
         CHECK((clock() - t0) / CLOCKS_PER_SEC < 6);
         CHECK(ngm_script_server_event(s, "demo:go", args, (size_t)n) == 1 && g_teleports == 2);
     }
+    /* ... also when the loop catches the stop with pcall */
+    {
+        const char *loop = "RegisterNetEvent('spin2', function() while true do pcall(function() while true do end end) end end)";
+        clock_t t0 = clock();
+        CHECK(ngm_script_load(s, "spin2", "c.lua", loop, strlen(loop)) == NGM_OK);
+        ngm_script_server_event(s, "spin2", NULL, 0);
+        CHECK((clock() - t0) / CLOCKS_PER_SEC < 6);
+    }
     /* client commands run locally; unknown ones belong to the server */
     g_sent_count = 0;
     CHECK(ngm_script_command(s, "Where a b") == 1);
@@ -411,6 +419,14 @@ static void test_client_scripts(void) {
     }
     /* binary chunks are refused */
     CHECK(ngm_script_load(s, "bin", "c.lua", "\x1bLua", 4) < 0);
+    {
+        const char *dump = "RegisterCommand('bc', function()\n"
+                           "  local f, err = load(string.dump(function() return 1 end))\n"
+                           "  ShowNotification(tostring(f) .. ' ' .. tostring(err ~= nil))\n"
+                           "end)";
+        CHECK(ngm_script_load(s, "bc", "c.lua", dump, strlen(dump)) == NGM_OK);
+        CHECK(ngm_script_command(s, "bc") == 1 && strcmp(g_notice, "nil true") == 0);
+    }
     (void)text;
     ngm_script_destroy(s);
     remove("ngm_test_asset.json");

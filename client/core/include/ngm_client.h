@@ -12,6 +12,8 @@ extern "C" {
 
 #define NGM_MAX_REMOTE_PLAYERS 256
 #define NGM_MAX_DOWNLOAD_FILES 4096
+/* Most a client stores for one server; larger offers are refused (console storage). */
+#define NGM_MAX_DOWNLOAD_BYTES (512u * 1024u * 1024u)
 
 typedef enum ngm_conn_state {
     NGM_CONN_DISCONNECTED = 0,

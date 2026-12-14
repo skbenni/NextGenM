@@ -236,7 +236,7 @@ So: resources, server and client scripts, commands, events and file downloads wo
 
 ## Client scripts
 
-Files listed as `client_script(s)` or `shared_script(s)` are run by every client once all files of the server are downloaded – in manifest order, each resource in its own Lua 5.4 state. The sandbox has `string`, `table`, `math`, `coroutine`, `utf8` and `json`, but **no** `io`, `os`, `require`, `dofile`, `loadfile`; precompiled chunks are refused; a call longer than 2 s is stopped; a resource may use 64 MiB. Clients can turn client scripts off (`no_client_scripts`); the files are still downloaded.
+Files listed as `client_script(s)` or `shared_script(s)` are run by every client once all files of the server are downloaded – in manifest order, each resource in its own Lua 5.4 state. The sandbox has `string`, `table`, `math`, `coroutine`, `utf8` and `json`, but **no** `io`, `os`, `require`, `dofile`, `loadfile`; precompiled chunks are refused (also through `load`); a call longer than 2 s is stopped, and `pcall` cannot catch that stop; a resource may use 64 MiB. A client stores at most 512 MiB of files per server; files beyond that are not downloaded. Clients can turn client scripts off (`no_client_scripts`); the files are still downloaded.
 
 ```lua
 local data = json.decode(LoadResourceFile(GetCurrentResourceName(), 'data/spawnpoints.json'))

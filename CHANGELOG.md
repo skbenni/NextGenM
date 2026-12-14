@@ -7,12 +7,20 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 **Protocol version 5** (encryption, more sync): update server and payload together.
 
+### Security
+- Client scripts: `load` accepted precompiled Lua bytecode, which Lua does not check – a server could reach any memory of a client. `load` now takes text only.
+- Client scripts: the 2 s stop could be caught with `pcall`/`xpcall`/`coroutine.resume`, so a loop around `pcall` froze the client. The stop now passes through them (test included).
+- Server: the per-IP rate counters were never removed, so packets with faked sender addresses grew the server's memory without end. Only the last second is kept now.
+- Server: one player could fill the shared script event queue and so drop everyone else's events; each player may now send 50 script events per second.
+- Server: after 10 wrong passwords an account refuses logins for 30 s, doubling with every further wrong one (before, a guesser could simply reconnect after the kick at 5 tries).
+- Client: a server could make a client store any amount of files; a client now stores at most 512 MiB per server.
+
 ### Added
 - **Encryption.** Everything after joining is encrypted and protected against changes: X25519 key exchange in HELLO/WELCOME, then ChaCha20-Poly1305 for every packet (new `SEALED` packet), per-direction keys, counters and a replay window. This covers account creation and login, chat, admin passwords and positions. The server has a long-term key (`data_dir/server_key`, created on first start, fingerprint in the log); clients remember it per server (`known_servers.txt`, like SSH) and refuse a changed key with a warning – in the menu pressing the server again trusts the new key, the simulator has `ngm-sim trust`. HELLO is padded to 1100 bytes (no amplification). Crypto in C for the console (`ngm_crypto.c`, X25519, ChaCha20-Poly1305, no dependencies), RustCrypto on the server; both tested against the RFC 7748/8439 vectors, against each other with fixed bytes, and with 400 random inputs against Python's `cryptography`.
 - **More sync.** `PlayerState` carries the weapon in hand, health, armour, aim pitch, flags for aiming, shooting, crouching, reloading and dead, and for vehicles engine, lights, high beam, siren, horn, open door, destroyed, body and engine condition (255 = unknown).
 - **View distance** for full servers: players within `near_distance` (300 m) get every update, up to `stream_distance` (1500 m) every `far_every`-th tick (4), farther ones none. `stream_distance = 0` turns it off.
 - **Scripts:** `GetPlayerHealth`, `GetPlayerArmour`, `GetPlayerWeapon`, `IsPlayerAiming/Shooting/Jumping/Crouching/Reloading/Dead/InVehicle`, `GetPlayerVehicleState` on the server and (for players the client sees) in client scripts; events `ngm:playerDied`, `ngm:playerEnteredVehicle`, `ngm:playerLeftVehicle`.
-- PS5: jumping is detected from the movement. Health, weapon, aiming and vehicle lights are sent as "unknown" until their game addresses are found.
+- PS5: **jump and crouch sync.** The payload sends the player's jump (`IS_PED_JUMPING`) and crouch (the height of the ped's collision in the ped pool; `IS_PED_DUCKING` does not see it), every 100 ms. Other players' peds crouch and stand up with `FORCE_PED_MOTION_STATE` (checked every second, kept while walking) and jump with `TASK_JUMP` while they move; from standing they are put in the run state for the jump and back to idle when the game reports the landing. Without these natives (other game version) a jump is still guessed from the movement. Health, weapon, aiming and vehicle lights are sent as "unknown" until their game addresses are found.
 - Simulator: `--known FILE`, `--weapon HEX`, prints the server's fingerprint and what it sees of others.
 - CI: the interop test records the traffic and checks that a password, a chat line and the admin password are not readable on the wire, that the client's fingerprint is the server's, that a changed server key is refused and accepted after `trust`, and that weapon, health and car lights reach other players. Example configs are loaded in the tests.
 

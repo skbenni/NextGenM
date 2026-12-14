@@ -175,7 +175,7 @@ A server with accounts (`accounts = true`, the default) sends `AUTH_CHALLENGE` r
 - **Key:** `key = PBKDF2-HMAC-SHA256(password, salt ‖ lower-case account name, 20 000 rounds, 32 bytes)`; `salt` is the server's (fixed, from `accounts.json`).
 - **Create** (`mode` 1): `proof = key`. The server stores the key – never a password.
 - **Log in** (`mode` 0): `proof = HMAC-SHA256(key, nonce ‖ session_token as u32 LE)`. The nonce is new per session, so a recorded login is useless.
-- **AUTH_RESULT status:** 0 OK (the player is in, named after the account), 1 wrong password, 2 unknown account, 3 name taken, 4 invalid name (3–24 letters, digits, `_`, `-`), 5 too many tries (5, then kicked), 6 banned, 7 not on the whitelist.
+- **AUTH_RESULT status:** 0 OK (the player is in, named after the account), 1 wrong password, 2 unknown account, 3 name taken, 4 invalid name (3–24 letters, digits, `_`, `-`), 5 too many tries (5 per connection, then kicked; after 10 wrong passwords in a row an account refuses logins for 30 s, doubling with each further wrong one), 6 banned, 7 not on the whitelist.
 - An account logged in a second time ends the first session.
 - Account messages travel encrypted (see Encryption): a listener learns neither the key nor the password, and cannot log in as anyone.
 

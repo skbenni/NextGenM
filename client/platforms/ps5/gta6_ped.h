@@ -50,6 +50,17 @@ int gta6_ped_turn(int pid, const gta6_offsets *o, const gta6_ref *r, float headi
 /* Puts a ped directly at pos facing heading (for large corrections). */
 int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float pos[3], float heading);
 
+/* Jump and crouch. gta6_pose_ready: 1 when the natives and the ped pool
+   match this game (checked once per process). */
+int gta6_pose_ready(int pid, const gta6_offsets *o);
+/* Whether a ped is jumping (IS_PED_JUMPING) / crouched (its collision is
+   low). ped is its address. 0 on success. */
+int gta6_ped_pose(int pid, const gta6_offsets *o, const gta6_ref *r, uint64_t ped, int *jumping, int *ducking);
+/* Makes a ped jump. Works only while it moves; see game_ps5.c for standing. */
+int gta6_ped_jump(int pid, const gta6_offsets *o, const gta6_ref *r);
+/* Forces a motion state (GTA6_MOTION_*): crouch_idle crouches, idle stands up. */
+int gta6_ped_motion(int pid, const gta6_offsets *o, const gta6_ref *r, uint32_t state);
+
 /* Removes a ped from the game. 0 when the game reported it removed. */
 int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped);
 
