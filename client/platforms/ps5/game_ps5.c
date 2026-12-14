@@ -113,6 +113,44 @@ static int game_read(uint64_t addr, void *buf, size_t len) { (void)addr; (void)b
 static void find_game(void) {}
 #endif
 
+/* shortcut: the first table is the one supported build; read the installed
+   version from param.json once a second build is supported. */
+uint32_t ps5_game_supported_version(void) { return GTA6_OFFSETS[0].game_version; }
+
+#ifdef NGM_PS5
+typedef struct app_launch_ctx {
+    uint32_t structsize;
+    uint32_t user_id;
+    uint32_t app_opt;
+    uint64_t crash_report;
+    uint32_t check_flag;
+} app_launch_ctx_t;
+int sceUserServiceInitialize(void *);
+int sceUserServiceGetForegroundUser(uint32_t *user_id);
+int sceSystemServiceLaunchApp(const char *title_id, char **argv, app_launch_ctx_t *ctx);
+int sceSystemServiceGetAppIdOfRunningBigApp(void);
+int sceSystemServiceKillApp(int app_id, int how, int reason, int core_dump);
+
+int ps5_game_launch(void) {
+    static int init = -1;
+    app_launch_ctx_t ctx;
+    char *argv[1] = {NULL};
+    int err, app;
+    if (init != 0) init = sceUserServiceInitialize(NULL);
+    memset(&ctx, 0, sizeof(ctx));
+    if ((err = sceUserServiceGetForegroundUser(&ctx.user_id)) != 0) return err;
+    app = sceSystemServiceGetAppIdOfRunningBigApp(); /* the launcher app: one big app at a time */
+    if (app > 0) {
+        if ((err = sceSystemServiceKillApp(app, -1, 0, 0)) != 0) return err;
+        sleep(2);
+    }
+    err = sceSystemServiceLaunchApp(GTA6_OFFSETS[0].title_id, argv, &ctx);
+    return err < 0 ? err : 0;
+}
+#else
+int ps5_game_launch(void) { return -1; }
+#endif
+
 uint32_t ps5_game_version(void) {
     if (!g_game.off) find_game();
     return g_game.off ? g_game.off->game_version : 0;

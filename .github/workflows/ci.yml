@@ -80,3 +80,50 @@ jobs:
           path: |
             client/platforms/ps5/nextgenm.elf
             client/platforms/ps5/probe/ngm-probe.elf
+
+  # The NextGenM launcher app (title PPSA99450): a native PS5 app built on
+  # drakmor/ps5-native-app-boilerplate (GPL-3.0, fetched by prepare.sh), with
+  # nextgenm.elf bundled. Set up like skbenni/yapfast-ps5's working build.
+  ps5-launcher:
+    needs: ps5-payloads
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q
+          sudo apt-get install -yq clang-18 lld-18 llvm libc++-18-dev libc++abi-18-dev
+      - name: UI preview (host render against a fake payload)
+        run: bash client/platforms/ps5-launcher/preview/preview.sh "$RUNNER_TEMP/preview"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-launcher-preview
+          path: ${{ runner.temp }}/preview/*.bmp
+      - uses: actions/download-artifact@v4
+        with:
+          name: ps5-payloads
+          path: payloads
+      - name: Get ps5-payload-sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.45 -R ps5-payload-dev/sdk -p ps5-payload-sdk.zip -D /tmp
+          unzip -q /tmp/ps5-payload-sdk.zip -d /tmp/ps5sdk
+          clang_path=$(find /tmp/ps5sdk -type f -name prospero-clang | head -1)
+          sudo mv "$(dirname "$(dirname "$clang_path")")" /opt/ps5-payload-sdk
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build the app
+        run: |
+          NGM_APP_DIR="$PWD/build/native-app" bash client/platforms/ps5-launcher/prepare.sh payloads/nextgenm.elf
+          make -C build/native-app app
+          # the app reads it from /app0/assets/ (its own folder when mounted)
+          mkdir -p build/native-app/dist/PPSA99450/assets
+          cp payloads/nextgenm.elf build/native-app/dist/PPSA99450/assets/
+          python3 client/platforms/ps5-launcher/validate-ps5-app.py build/native-app/dist/PPSA99450/eboot.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-launcher-PPSA99450
+          path: build/native-app/dist/PPSA99450

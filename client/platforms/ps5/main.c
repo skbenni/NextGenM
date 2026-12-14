@@ -10,7 +10,14 @@
 #include "game_ps5.h"
 #include "gta6_ped.h"
 
+#include "ngm_ipc.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -111,6 +118,162 @@ static void autoconnect_try(ngm_client *client, const char *address) {
         printf("[NextGenM] autoconnect.txt: %s\n", ngm_client_last_error(client));
 }
 
+/* ------------------------------------------------ launcher app (IPC) */
+
+/* The launcher app talks to us on 127.0.0.1 (see ngm_ipc.h): it asks to
+   join a server; we connect at once (files download before the game runs)
+   and start GTA VI once they are there. Started normally, GTA VI stays
+   single player. */
+static int g_ipc_listen = -1, g_ipc_conn = -1;
+static char g_ipc_buf[NGM_IPC_LINE_MAX];
+static size_t g_ipc_len;
+static int g_autoconnect_off; /* the launcher took over */
+static int g_launch_pending; /* the launcher is up: start the game once a server is joined (see launch_poll) */
+static int g_launched;        /* this session started the game */
+
+static void ipc_open(void) {
+    struct sockaddr_in a;
+    int one = 1;
+    g_ipc_listen = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_ipc_listen < 0) return;
+    setsockopt(g_ipc_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(NGM_IPC_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* never reachable from the network */
+    if (bind(g_ipc_listen, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(g_ipc_listen, 2) != 0) {
+        printf("[NextGenM] launcher port %d not available\n", NGM_IPC_PORT);
+        close(g_ipc_listen);
+        g_ipc_listen = -1;
+        return;
+    }
+    fcntl(g_ipc_listen, F_SETFL, fcntl(g_ipc_listen, F_GETFL) | O_NONBLOCK);
+}
+
+static void ipc_answer(const char *line) {
+    size_t n = strlen(line);
+    if (g_ipc_conn >= 0 && send(g_ipc_conn, line, n, 0) != (ssize_t)n) {
+        close(g_ipc_conn);
+        g_ipc_conn = -1;
+    }
+}
+
+static void ipc_line(ngm_client *client, ngm_menu *menu, const char *line, int game_running) {
+    static ngm_ipc_args a; /* text up to a line: not on the small stack */
+    static char out[NGM_IPC_LINE_MAX * (NGM_MENU_MAX_LINES + 8)];
+    ngm_menu_view v;
+    uint64_t t = now_ms();
+    switch (ngm_ipc_parse(line, &a)) {
+    case NGM_IPC_STATUS:
+        ngm_ipc_status(client, game_running, out, sizeof(out));
+        ipc_answer(out);
+        return;
+    case NGM_IPC_VIEW:
+        ngm_menu_view_get(menu, &v);
+        ngm_ipc_view(&v, out, sizeof(out));
+        ipc_answer(out);
+        return;
+    case NGM_IPC_OPEN:
+        /* The launcher is a big app, so GTA VI is closed (or closing: the
+           game check can lag a few seconds). It replaces autoconnect: drop
+           that connection; only a server picked in the list starts the game. */
+        ngm_client_disconnect(client);
+        g_autoconnect_off = 1;
+        ngm_menu_open(menu, t);
+        g_launch_pending = 1;
+        g_launched = 0;
+        break;
+    case NGM_IPC_KEY:
+        ngm_menu_input(menu, (ngm_menu_input_t)a.key, t);
+        break;
+    case NGM_IPC_TEXT:
+        ngm_menu_text(menu, a.text, t);
+        break;
+    case NGM_IPC_CANCEL:
+        ngm_menu_text(menu, NULL, t);
+        break;
+    case NGM_IPC_JOIN:
+        ngm_client_disconnect(client);
+        if (ngm_client_connect(client, a.host, a.port, t) != NGM_OK) {
+            snprintf(out, sizeof(out), "err %s\n", ngm_client_last_error(client));
+            ipc_answer(out);
+            return;
+        }
+        printf("[NextGenM] launcher: join %s:%u\n", a.host, (unsigned)a.port);
+        g_launch_pending = 1;
+        g_launched = 0;
+        break;
+    case NGM_IPC_LEAVE:
+        ngm_client_disconnect(client);
+        g_launch_pending = 0;
+        g_launched = 0;
+        break;
+    default:
+        ipc_answer("err unknown command\n");
+        return;
+    }
+    ipc_answer("ok\n");
+}
+
+static void ipc_poll(ngm_client *client, ngm_menu *menu, int game_running) {
+    if (g_ipc_listen < 0) return;
+    if (g_ipc_conn < 0) {
+        g_ipc_conn = accept(g_ipc_listen, NULL, NULL);
+        if (g_ipc_conn < 0) return;
+        fcntl(g_ipc_conn, F_SETFL, fcntl(g_ipc_conn, F_GETFL) | O_NONBLOCK);
+        g_ipc_len = 0;
+    }
+    for (;;) {
+        char *nl;
+        ssize_t n = recv(g_ipc_conn, g_ipc_buf + g_ipc_len, sizeof(g_ipc_buf) - 1 - g_ipc_len, 0);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            close(g_ipc_conn);
+            g_ipc_conn = -1;
+            return;
+        }
+        if (n < 0) return;
+        g_ipc_len += (size_t)n;
+        g_ipc_buf[g_ipc_len] = 0;
+        while ((nl = strchr(g_ipc_buf, '\n')) != NULL) {
+            *nl = 0;
+            ipc_line(client, menu, g_ipc_buf, game_running);
+            if (g_ipc_conn < 0) return;
+            g_ipc_len -= (size_t)(nl + 1 - g_ipc_buf);
+            memmove(g_ipc_buf, nl + 1, g_ipc_len + 1);
+        }
+        if (g_ipc_len >= sizeof(g_ipc_buf) - 1) { /* a line that never ends */
+            close(g_ipc_conn);
+            g_ipc_conn = -1;
+            return;
+        }
+    }
+}
+
+/* Starts the game once the files are there; ends the session when the
+   game started for it is closed. */
+static void launch_poll(ngm_client *client, int game_running) {
+    ngm_download_info d;
+    /* pending stays while the player picks a server or logs in; it acts on the
+       first connection that has all its files */
+    /* 1 = wait for a new connection, 2 = it is under way: an old one never starts the game */
+    if (g_launch_pending == 1 && ngm_client_state(client) != NGM_CONN_CONNECTED) g_launch_pending = 2;
+    if (g_launch_pending == 2 && ngm_client_state(client) == NGM_CONN_CONNECTED) {
+        ngm_client_downloads(client, &d);
+        if (d.ready) {
+            int err = ps5_game_launch();
+            printf("[NextGenM] launcher: start GTA VI: %s (%x)\n", err ? "failed" : "ok", (unsigned)err);
+            g_launch_pending = 0;
+            g_launched = !err;
+        }
+    }
+    if (g_launched && game_running) g_launched = 2;
+    if (g_launched == 2 && !game_running) { /* the player quit the game */
+        printf("[NextGenM] launcher: game closed, leaving the server\n");
+        ngm_client_disconnect(client);
+        g_launched = 0;
+    }
+}
+
 int main(void) {
     ngm_game_api api;
     ngm_client_config cfg;
@@ -135,7 +298,8 @@ int main(void) {
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.platform = NGM_PLATFORM_PS5;
-    cfg.game_version = ps5_game_version(); /* 0 if the game is not running yet */
+    cfg.game_version = ps5_game_version();
+    if (!cfg.game_version) cfg.game_version = ps5_game_supported_version(); /* the launcher connects first */
     read_line(NGM_NAME_FILE, cfg.name, sizeof(cfg.name));
     if (!ngm_name_is_valid(cfg.name)) snprintf(cfg.name, sizeof(cfg.name), "PS5-Player");
     snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", NGM_CACHE_DIR);
@@ -159,11 +323,22 @@ int main(void) {
     read_line(NGM_AUTOCONNECT_FILE, autoconnect, sizeof(autoconnect));
     if (autoconnect[0]) autoconnect_try(client, autoconnect);
 
+    ipc_open();
+
     for (;;) {
         uint64_t t = now_ms();
+        static uint64_t last_game_check;
+        static int game_running;
+        if (t - last_game_check >= 1000) { /* finding the game walks the process list */
+            last_game_check = t;
+            game_running = ps5_game_version() != 0;
+        }
+        ipc_poll(client, menu, game_running);
+        launch_poll(client, game_running);
         static uint64_t last_try;
         /* autoconnect: connect again after a lost connection (e.g. a game restart) */
-        if (autoconnect[0] && ngm_client_state(client) == NGM_CONN_DISCONNECTED && t - last_try >= 10000) {
+        if (autoconnect[0] && !g_autoconnect_off && ngm_client_state(client) == NGM_CONN_DISCONNECTED &&
+            t - last_try >= 10000) {
             last_try = t;
             autoconnect_try(client, autoconnect);
         }

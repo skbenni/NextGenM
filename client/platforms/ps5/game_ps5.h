@@ -7,6 +7,13 @@
 /* Game version of the running GTA VI (e.g. 1002001), 0 if not found/unsupported. */
 uint32_t ps5_game_version(void);
 
+/* The build these offsets support, also when the game is not running yet
+ * (the launcher connects before it starts the game). */
+uint32_t ps5_game_supported_version(void);
+
+/* Starts GTA VI (PPSA38500) for the foreground user. 0 or an error code. */
+int ps5_game_launch(void);
+
 /* Our player id on the server (0 = not connected), so a remote player who
  * rides in our vehicle can be seated in it. */
 void ps5_game_set_player_id(uint16_t id);

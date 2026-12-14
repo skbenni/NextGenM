@@ -14,3 +14,5 @@ __pycache__/
 /whitelist.json
 /kvp/
 /server_key
+/build/
+/build-win/

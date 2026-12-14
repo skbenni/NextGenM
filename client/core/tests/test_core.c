@@ -14,6 +14,8 @@
 #include <string.h>
 
 static int failures = 0;
+#include "ngm_ipc.h"
+
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 
 static void test_wire_layout(void) {
@@ -763,6 +765,43 @@ static void test_crypto(void) {
     CHECK(ngm_random(s1, 32) == 0 && ngm_random(s2, 32) == 0 && memcmp(s1, s2, 32) != 0);
 }
 
+static void test_ipc(void) {
+    ngm_ipc_args j;
+    char out[NGM_IPC_LINE_MAX * 4];
+    ngm_menu_view v;
+    CHECK(ngm_ipc_parse("status\n", &j) == NGM_IPC_STATUS);
+    CHECK(ngm_ipc_parse("leave", &j) == NGM_IPC_LEAVE && ngm_ipc_parse("view", &j) == NGM_IPC_VIEW);
+    CHECK(ngm_ipc_parse("open\n", &j) == NGM_IPC_OPEN && ngm_ipc_parse("cancel", &j) == NGM_IPC_CANCEL);
+    CHECK(ngm_ipc_parse("key 2\n", &j) == NGM_IPC_KEY && j.key == NGM_IN_ACCEPT);
+    CHECK(ngm_ipc_parse("key 9", &j) == NGM_IPC_BAD && ngm_ipc_parse("key -1", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("key 2x", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("text my server.de:27450\n", &j) == NGM_IPC_TEXT && !strcmp(j.text, "my server.de:27450"));
+    CHECK(ngm_ipc_parse("text pw \r\n", &j) == NGM_IPC_TEXT && !strcmp(j.text, "pw "));
+    CHECK(ngm_ipc_parse("join 192.168.1.5 27450\n", &j) == NGM_IPC_JOIN && !strcmp(j.host, "192.168.1.5") && j.port == 27450);
+    CHECK(ngm_ipc_parse("join play.example.org 1", &j) == NGM_IPC_JOIN && j.port == 1);
+    CHECK(ngm_ipc_parse("join host 0", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("join host 70000", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("join bad;host 27450", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("join host 27450 more", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("", &j) == NGM_IPC_BAD && ngm_ipc_parse("reboot", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_status(NULL, 1, out, sizeof(out)) > 0 && !strcmp(out, "status 0 1 0 0 0 0 0 \n"));
+    memset(&v, 0, sizeof(v));
+    CHECK(ngm_ipc_view(&v, out, sizeof(out)) == 4 && !strcmp(out, "end\n"));
+    v.visible = 1;
+    v.title = "Online";
+    v.count = 2;
+    v.lines[0] = "Server A";
+    v.lines[1] = "two\nlines";
+    v.selected = 1;
+    v.status = "";
+    v.wants_text = 1;
+    v.text_prompt = "Password";
+    v.text_secret = 1;
+    ngm_ipc_view(&v, out, sizeof(out));
+    CHECK(!strcmp(out, "title Online\nselected 1\nstatus \ndetail \nprompt 1 Password\nline Server A\nline two lines\nend\n"));
+    CHECK(ngm_ipc_view(&v, out, 40) <= 39 && strstr(out, "end\n") != NULL); /* too small: lines left out, end kept */
+}
+
 int main(void) {
     if (ngm_net_init() != NGM_OK) return 2;
     test_wire_layout();
@@ -774,6 +813,7 @@ int main(void) {
     test_client_scripts();
     test_validation();
     test_parse_address();
+    test_ipc();
     test_serverlist_persistence();
     test_menu_flow();
     test_loco();

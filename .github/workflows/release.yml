@@ -69,8 +69,48 @@ jobs:
           name: ps5
           path: out/*
 
+  # Same steps as the ps5-launcher job in ci.yml.
+  launcher:
+    needs: ps5
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q
+          sudo apt-get install -yq clang-18 lld-18 llvm libc++-18-dev libc++abi-18-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: ps5
+          path: payloads
+      - name: Get ps5-payload-sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.45 -R ps5-payload-dev/sdk -p ps5-payload-sdk.zip -D /tmp
+          unzip -q /tmp/ps5-payload-sdk.zip -d /tmp/ps5sdk
+          clang_path=$(find /tmp/ps5sdk -type f -name prospero-clang | head -1)
+          sudo mv "$(dirname "$(dirname "$clang_path")")" /opt/ps5-payload-sdk
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build and package the app
+        run: |
+          NGM_APP_DIR="$PWD/build/native-app" bash client/platforms/ps5-launcher/prepare.sh payloads/nextgenm.elf
+          make -C build/native-app app
+          python3 client/platforms/ps5-launcher/validate-ps5-app.py build/native-app/dist/PPSA99450/eboot.bin
+          mkdir -p build/native-app/dist/PPSA99450/assets out
+          cp payloads/nextgenm.elf build/native-app/dist/PPSA99450/assets/
+          (cd build/native-app/dist && zip -qr ../../../out/nextgenm-launcher-PPSA99450.zip PPSA99450)
+          (cd out && sha256sum nextgenm-launcher-PPSA99450.zip > nextgenm-launcher-PPSA99450.zip.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher
+          path: out/*
+
   publish:
-    needs: [server, ps5]
+    needs: [server, ps5, launcher]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,7 +131,7 @@ jobs:
             echo
             echo "Modded (scripts and downloads): \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/deploy/install-modded.sh | sudo bash\`"
             echo
-            echo "PS5: send \`nextgenm.elf\` to your ELF loader (port 9021) while GTA VI runs (build PPSA38500 01.002.001)."
+            echo "PS5 (GTA VI PPSA38500 01.002.001): unzip \`nextgenm-launcher-PPSA99450.zip\` to \`/data/homebrew/\` (ShadowMountPlus), then open **NextGenM** on the home screen. Or send \`nextgenm.elf\` to your ELF loader (port 9021) by hand."
             echo
             echo "${notes:-See CHANGELOG.md}"
           } > notes.md
