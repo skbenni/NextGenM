@@ -11,7 +11,9 @@
  *                 [--cache DIR] [--expect-files N]   download resource files of a modded server
  *                 [--chat TEXT]... [--event NAME [ARG]]   talk to server scripts
  *   ngm-sim menu  <address> <name>      scripted walk through the "Online Mode" menu
+ *   ngm-sim web   <address> [--port N] [--listen ADDR]   a player steered from a browser (web.c)
  */
+#include "sim.h"
 #include "ngm_menu.h"
 #include "ngm_value.h"
 
@@ -22,16 +24,16 @@
 
 #ifdef _WIN32
 #  include <windows.h>
-static uint64_t now_ms(void) { return (uint64_t)GetTickCount64(); }
-static void sleep_ms(unsigned ms) { Sleep(ms); }
+uint64_t now_ms(void) { return (uint64_t)GetTickCount64(); }
+void sleep_ms(unsigned ms) { Sleep(ms); }
 #else
 #  include <time.h>
-static uint64_t now_ms(void) {
+uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
-static void sleep_ms(unsigned ms) {
+void sleep_ms(unsigned ms) {
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
 }
@@ -43,7 +45,7 @@ typedef struct sim {
     int spawned_total;
 } sim;
 
-static int g_verbose = 0;
+int g_verbose = 0;
 static int g_have_at = 0;
 static float g_at[3], g_radius = 10.0f;
 static float g_speed = 1.4f;            /* m/s along the circle */
@@ -59,34 +61,32 @@ static const char *g_known = ""; /* --known FILE: pinned server keys */
 static uint32_t g_weapon = 0;   /* --weapon HEX: hold it and aim now and then */
 
 /* Accounts: log in, or create the account when the server does not know it.
-   Without --account: the player name (made valid), password "sim-<name>-pw". */
-static void sim_auth(ngm_client *c, const char *player) {
-    static int step; /* 0 = nothing sent, 1 = login sent, 2 = register sent */
-    static char acc[33], pw[64];
+   account NULL/empty: the player name (made valid); password NULL/empty: "sim-<account>-pw".
+   *step starts at 0 for each new client. */
+void sim_auth(ngm_client *c, const char *account, const char *player, const char *password, int *step) {
+    char acc[33], pw[64];
     size_t i, n = 0;
+    const char *src = account && *account ? account : player;
     if (ngm_client_auth_state(c) != NGM_AUTH_NEEDED) {
-        if (ngm_client_auth_state(c) == NGM_AUTH_NONE) step = 0;
+        if (ngm_client_auth_state(c) == NGM_AUTH_NONE) *step = 0;
         return;
     }
-    if (!acc[0]) {
-        const char *src = g_account ? g_account : player;
-        for (i = 0; src[i] && n < 24; i++) {
-            char ch = src[i];
-            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') acc[n++] = ch;
-        }
-        while (n < 3) acc[n++] = '_';
-        acc[n] = 0;
-        snprintf(pw, sizeof(pw), "%s", g_password ? g_password : "");
-        if (!pw[0]) snprintf(pw, sizeof(pw), "sim-%s-pw", acc);
+    for (i = 0; src[i] && n < 24; i++) {
+        char ch = src[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') acc[n++] = ch;
     }
-    if (step == 0) {
-        step = 1;
+    while (n < 3) acc[n++] = '_';
+    acc[n] = 0;
+    snprintf(pw, sizeof(pw), "%s", password ? password : "");
+    if (!pw[0]) snprintf(pw, sizeof(pw), "sim-%s-pw", acc);
+    if (*step == 0) {
+        *step = 1;
         printf("[account] log in as %s: %s\n", acc, ngm_strerror(ngm_client_login(c, acc, pw, 0, 0)));
-    } else if (step == 1 && ngm_client_auth_status(c) == NGM_AUTH_STATUS_UNKNOWN_ACCOUNT) {
-        step = 2;
+    } else if (*step == 1 && ngm_client_auth_status(c) == NGM_AUTH_STATUS_UNKNOWN_ACCOUNT) {
+        *step = 2;
         printf("[account] create %s: %s\n", acc, ngm_strerror(ngm_client_login(c, acc, pw, 1, 0)));
-    } else if (step < 3) {
-        step = 3; /* wrong password etc.: give up, the server decides */
+    } else if (*step < 3) {
+        *step = 3; /* wrong password etc.: give up, the server decides */
         printf("[account] failed: %s\n", ngm_client_auth_message(c));
     }
 }
@@ -184,9 +184,38 @@ static void sim_file_ready(void *u, const char *resource, const char *path, cons
     printf("[file]    %s/%s -> %s\n", resource, path, local);
 }
 
+/* "jump,crouch,..." for the flags and vehicle flags that are set. */
+void sim_flags_text(const ngm_player_state *s, char *out, size_t cap) {
+    static const char *const fl[8] = {"vehicle", "sprint", "jump", "aim", "shoot", "crouch", "reload", "dead"};
+    static const char *const vf[7] = {"engine", "lights", "highbeam", "siren", "horn", "door", "destroyed"};
+    size_t n = 0;
+    int i;
+    out[0] = 0;
+    for (i = 0; i < 8; i++)
+        if (s->flags & (1u << i) && n < cap) n += (size_t)snprintf(out + n, cap - n, "%s%s", n ? "," : "", fl[i]);
+    for (i = 0; i < 7 && (s->flags & NGM_FLAG_IN_VEHICLE); i++)
+        if (s->vehicle_flags & (1u << i) && n < cap) n += (size_t)snprintf(out + n, cap - n, "%s%s", n ? "," : "", vf[i]);
+}
+
 static void sim_remote_update(void *u, uint16_t id, const ngm_player_state *s) {
+    static struct { uint8_t flags, vflags, health, armour; uint32_t weapon; uint64_t model; } last[65536];
     (void)u;
     if (!g_verbose) return;
+    if (last[id].flags != s->flags || last[id].vflags != s->vehicle_flags || last[id].weapon != s->weapon ||
+        last[id].health != s->health || last[id].armour != s->armour || last[id].model != s->vehicle_model) {
+        char f[160];
+        sim_flags_text(s, f, sizeof(f));
+        printf("[change]  #%u [%s] weapon %08X health %u armour %u%s", id, f, (unsigned)s->weapon, s->health, s->armour,
+               s->flags & NGM_FLAG_IN_VEHICLE ? "" : "\n");
+        if (s->flags & NGM_FLAG_IN_VEHICLE)
+            printf(" vehicle %016llX body %u engine %u\n", (unsigned long long)s->vehicle_model, s->vehicle_body, s->vehicle_engine);
+        last[id].flags = s->flags;
+        last[id].vflags = s->vehicle_flags;
+        last[id].weapon = s->weapon;
+        last[id].health = s->health;
+        last[id].armour = s->armour;
+        last[id].model = s->vehicle_model;
+    }
     if (s->flags & NGM_FLAG_IN_VEHICLE)
         printf("[update]  #%u %.1f %.1f %.1f in vehicle %016llx owner %u seat %d\n", id, s->pos[0], s->pos[1], s->pos[2],
                (unsigned long long)s->vehicle_model, s->vehicle_owner, s->seat);
@@ -317,12 +346,12 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
     }
     end = now_ms() + (uint64_t)seconds * 1000u;
     {
-        int sent = 0;
+        int sent = 0, auth_step = 0;
         uint64_t connected_at = 0;
         while (now_ms() < end) {
             ngm_client_update(c, now_ms());
             if (ngm_client_state(c) == NGM_CONN_DISCONNECTED) break;
-            sim_auth(c, name);
+            sim_auth(c, g_account, name, g_password, &auth_step);
             if (ngm_client_state(c) == NGM_CONN_CONNECTED && !connected_at &&
                 (ngm_client_auth_state(c) == NGM_AUTH_OK || ngm_client_auth_state(c) == NGM_AUTH_NONE))
                 connected_at = now_ms();
@@ -493,7 +522,9 @@ static void usage(void) {
             "                [--known FILE]   remember server keys there, warn if one changes\n"
             "                [--weapon HEX]   hold this weapon, aim every other 2 s\n"
             "  ngm-sim trust <address> --known FILE   accept a server's new key\n"
-            "  ngm-sim menu  <address> <name>\n");
+            "  ngm-sim menu  <address> <name>\n"
+            "  ngm-sim web   <address> [--port N] [--listen ADDR] [--known FILE] [--cache DIR] [--verbose]\n"
+            "                a player steered from a browser page at http://127.0.0.1:8080/\n");
 }
 
 int main(int argc, char **argv) {
@@ -562,6 +593,20 @@ int main(int argc, char **argv) {
                  ? 0
                  : 1;
         printf(rc ? "Could not update %s\n" : "The next join stores the new key (%s)\n", argv[4]);
+    } else if (!strcmp(argv[1], "web")) {
+        const char *listen_addr = "127.0.0.1";
+        int port = 8080;
+        rc = 0;
+        for (i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--listen") && i + 1 < argc) listen_addr = argv[++i];
+            else if (!strcmp(argv[i], "--known") && i + 1 < argc) g_known = argv[++i];
+            else if (!strcmp(argv[i], "--cache") && i + 1 < argc) g_cache = argv[++i];
+            else if (!strcmp(argv[i], "--verbose")) g_verbose = 1;
+            else rc = 2;
+        }
+        if (rc || port < 1 || port > 65535) usage();
+        else rc = cmd_web(argv[2], listen_addr, (uint16_t)port, g_known, g_cache);
     } else if (!strcmp(argv[1], "menu") && argc >= 4) {
         rc = cmd_menu(argv[2], argv[3]);
     } else {

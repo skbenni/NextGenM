@@ -44,10 +44,21 @@ else()
   target_link_libraries(ngm_core PUBLIC m)
 endif()
 
-add_executable(ngm_core_tests core/tests/test_core.c)
+add_executable(ngm_core_tests core/tests/test_core.c platforms/desktop-sim/ngm_pad.c)
+target_include_directories(ngm_core_tests PRIVATE platforms/desktop-sim)
 target_link_libraries(ngm_core_tests ngm_core)
 
-add_executable(ngm-sim platforms/desktop-sim/main.c)
+# The web controller page is embedded in ngm-sim as a byte array.
+set(NGM_WEB_PAGE ${CMAKE_CURRENT_SOURCE_DIR}/platforms/desktop-sim/web_page.html)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${NGM_WEB_PAGE})
+file(READ ${NGM_WEB_PAGE} NGM_WEB_HEX HEX)
+string(REGEX REPLACE "(..)" "0x\\1," NGM_WEB_HEX "${NGM_WEB_HEX}")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/web_page.h.tmp
+     "static const unsigned char ngm_web_page[] = {${NGM_WEB_HEX}};\n")
+configure_file(${CMAKE_CURRENT_BINARY_DIR}/gen/web_page.h.tmp ${CMAKE_CURRENT_BINARY_DIR}/gen/web_page.h COPYONLY)
+
+add_executable(ngm-sim platforms/desktop-sim/main.c platforms/desktop-sim/web.c platforms/desktop-sim/ngm_pad.c)
+target_include_directories(ngm-sim PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
 target_link_libraries(ngm-sim ngm_core)
 
 enable_testing()
