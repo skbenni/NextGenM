@@ -126,6 +126,8 @@ cmake -S client -B client/build && cmake --build client/build
 ./client/build/ngm-sim join 127.0.0.1 Lucia --cache ./cache --chat "/players" --event assets-demo:hello "Hi"
 ```
 
+A player steered by hand from the browser: `ngm-sim web 127.0.0.1` (see [docs/AUTOMATION.md](docs/AUTOMATION.md#web-controller)).
+
 ## Layout
 
 ```

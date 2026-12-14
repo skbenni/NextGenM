@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>NextGenM web controller</title>
+<style>
+:root {
+  --night: #1a2133; --night-2: #243049; --ink: #e8ecf4; --muted: #9aa6bd; --line: #34405a;
+  --shell: #e4e8ef; --shell-shade: #c3cad7; --band: #262e40; --blue: #3b6fe0; --bad: #ff8a8a; --good: #6fd6a8;
+  --cross: #8fb3f0; --circle: #f0848c; --square: #e29bd2; --triangle: #5fd0b9;
+  font-family: Bahnschrift, "DIN Alternate", "Segoe UI", system-ui, sans-serif;
+  color: var(--ink); background: var(--night);
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 65% 20%, var(--night-2), var(--night) 60%); }
+header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .9rem 1.25rem; border-bottom: 1px solid var(--line); }
+h1 { font-size: 1.15rem; font-weight: 600; margin: 0; letter-spacing: .01em; }
+h2 { font-size: 1rem; font-weight: 600; margin: 0 0 .6rem; }
+.pill { padding: .3rem .75rem; border-radius: 999px; background: var(--line); font-size: .9rem; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill.connected { background: #1f5a45; } .pill.bad { background: #6b2630; } .pill.busy { background: #3a4a7a; }
+main { display: grid; grid-template-columns: minmax(280px, 340px) 1fr; gap: 1.25rem; padding: 1.25rem; max-width: 1280px; margin: 0 auto; }
+.panel { background: rgba(14, 19, 32, .55); border: 1px solid var(--line); border-radius: 14px; padding: 1rem; }
+.side { display: flex; flex-direction: column; gap: 1rem; }
+label { display: block; font-size: .85rem; color: var(--muted); margin: .55rem 0 .2rem; }
+input[type=text], input[type=password], input:not([type]) { width: 100%; padding: .55rem .65rem; border-radius: 8px; border: 1px solid var(--line); background: #10172a; color: var(--ink); font: inherit; }
+.row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: .5rem; }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+button.act { margin-top: .9rem; width: 100%; padding: .65rem; border-radius: 8px; border: 0; background: var(--blue); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+button.act.quiet { background: var(--line); }
+button.act:disabled { opacity: .6; cursor: progress; }
+.err { color: var(--bad); font-size: .9rem; margin: .6rem 0 0; min-height: 1.2em; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem .8rem; margin: 0; font-size: .9rem; }
+dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.chips { display: flex; flex-wrap: wrap; gap: .3rem; }
+.chip { background: var(--line); border-radius: 6px; padding: .05rem .45rem; font-size: .8rem; }
+.slider { display: grid; grid-template-columns: 7.5rem 1fr 2.5rem; align-items: center; gap: .5rem; font-size: .85rem; color: var(--muted); }
+.slider input { width: 100%; accent-color: var(--blue); }
+.stage { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
+.hint { color: var(--muted); font-size: .85rem; margin: 0; line-height: 1.5; }
+kbd { background: var(--line); border-radius: 4px; padding: 0 .3rem; font: inherit; font-size: .8rem; }
+.lower { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+ol.log { list-style: none; margin: 0; padding: 0; font-size: .85rem; max-height: 16rem; overflow: auto; }
+ol.log li { padding: .15rem 0; border-bottom: 1px solid rgba(52, 64, 90, .5); overflow-wrap: anywhere; }
+table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+th { text-align: left; color: var(--muted); font-weight: 500; } td, th { padding: .2rem .3rem; border-bottom: 1px solid rgba(52, 64, 90, .5); }
+.empty { color: var(--muted); font-size: .85rem; }
+#chat { display: none; gap: .5rem; } #chat.open { display: flex; }
+#chat input { flex: 1; }
+#chat button { margin: 0; width: auto; padding: .55rem 1rem; }
+#debug { display: none; white-space: pre-wrap; font-size: .75rem; max-height: 20rem; overflow: auto; margin: 0; }
+#debug.open { display: block; }
+
+/* the controller */
+.pad { position: relative; width: 100%; max-width: 760px; margin: 0 auto; aspect-ratio: 16 / 10; touch-action: none; user-select: none; -webkit-user-select: none; }
+.shell { position: absolute; left: 6%; right: 6%; top: 13%; height: 52%; background: var(--shell); border-radius: 26% 26% 18% 18% / 40% 40% 34% 34%; box-shadow: inset 0 -10px 0 var(--shell-shade); }
+.grip { position: absolute; top: 44%; width: 25%; height: 52%; background: var(--shell); border-radius: 40% 40% 50% 50% / 30% 30% 70% 70%; box-shadow: inset 0 -10px 0 var(--shell-shade); }
+.grip.l { left: 6%; transform: rotate(14deg); } .grip.r { right: 6%; transform: rotate(-14deg); }
+.band { position: absolute; left: 30%; width: 40%; top: 13%; height: 46%; background: var(--band); border-radius: 0 0 28% 28% / 0 0 40% 40%; }
+.b, .stick { position: absolute; display: grid; place-items: center; border: 0; padding: 0; font: inherit; color: #3d4659; cursor: pointer; transition: transform .06s, filter .06s; }
+.b:focus-visible, .stick:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
+.b.on { transform: scale(.9); filter: brightness(1.35); box-shadow: 0 0 0 3px rgba(255, 255, 255, .55); }
+.face { width: 8%; aspect-ratio: 1; border-radius: 50%; background: #20283a; font-size: clamp(.9rem, 2.6vw, 1.6rem); font-weight: 700; }
+.face svg { width: 52%; height: 52%; }
+.cross { color: var(--cross); left: 78%; top: 44%; } .circle { color: var(--circle); left: 86.5%; top: 31%; }
+.square { color: var(--square); left: 69.5%; top: 31%; } .triangle { color: var(--triangle); left: 78%; top: 18%; }
+.dp { width: 6.4%; aspect-ratio: 1; background: #20283a; color: #cfd6e4; border-radius: 22%; }
+.dp svg { width: 50%; }
+.up { left: 16.8%; top: 19%; } .down { left: 16.8%; top: 41%; } .left { left: 10%; top: 30%; } .right { left: 23.6%; top: 30%; }
+.sh { background: #cfd5df; color: #3d4659; font-size: clamp(.7rem, 1.8vw, 1rem); font-weight: 700; }
+.l2, .r2 { top: 0; width: 15%; height: 8%; border-radius: 40% 40% 10% 10%; } .l2 { left: 12%; } .r2 { right: 12%; }
+.l1, .r1 { top: 9%; width: 17%; height: 5.5%; border-radius: 30%; } .l1 { left: 11%; } .r1 { right: 11%; }
+.small { width: 7.6%; height: 6%; border-radius: 40%; background: #20283a; color: #cfd6e4; font-size: clamp(.5rem, 1.5vw, .75rem); }
+.create { left: 23.2%; top: 15%; } .options { right: 23.2%; top: 15%; }
+.touch { left: 31.5%; top: 14.5%; width: 37%; height: 26%; background: #2f3850; color: var(--muted); border-radius: 8% 8% 22% 22% / 14% 14% 40% 40%; font-size: clamp(.65rem, 1.5vw, .9rem); }
+.ps { left: 47.2%; top: 47%; width: 5.6%; aspect-ratio: 1; border-radius: 50%; background: #11161f; color: #fff; font-size: clamp(.55rem, 1.3vw, .8rem); font-weight: 700; }
+.stick { width: 17%; aspect-ratio: 1; border-radius: 50%; background: #20283a; touch-action: none; }
+.stick.ls { left: 24%; top: 48%; } .stick.rs { left: 59%; top: 48%; }
+.knob { width: 58%; aspect-ratio: 1; border-radius: 50%; background: radial-gradient(circle at 50% 40%, #4a556e, #2a3246); box-shadow: 0 4px 0 #141a27; display: grid; place-items: center; color: #8f9bb3; font-size: clamp(.55rem, 1.3vw, .8rem); pointer-events: none; }
+.stick.on .knob { box-shadow: 0 0 0 3px rgba(255, 255, 255, .55); }
+
+@media (max-width: 860px) {
+  main { grid-template-columns: 1fr; padding: .75rem; }
+  .stage { order: -1; }
+  .lower { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { .b, .stick { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>NextGenM web controller</h1>
+  <div class="pill" id="pill" role="status">Not joined</div>
+</header>
+<main>
+  <div class="side">
+    <form class="panel" id="joinForm" autocomplete="off">
+      <h2>Create a player</h2>
+      <p class="hint" id="serverLine">Server: …</p>
+      <label for="f-name">Name</label>
+      <input id="f-name" name="name" required maxlength="32" value="WebPlayer">
+      <div class="row2">
+        <div><label for="f-account">Account (optional)</label><input id="f-account" name="account" maxlength="24"></div>
+        <div><label for="f-password">Password (optional)</label><input id="f-password" name="password" type="password" maxlength="63"></div>
+      </div>
+      <label>Spawn position (x, y, z)</label>
+      <div class="row3">
+        <input name="x" aria-label="x" inputmode="decimal" value="0">
+        <input name="y" aria-label="y" inputmode="decimal" value="0">
+        <input name="z" aria-label="z" inputmode="decimal" value="30">
+      </div>
+      <div class="row2">
+        <div><label for="f-car">Car model (hex)</label><input id="f-car" name="car" placeholder="1A57DBC37E9F7092"></div>
+        <div><label for="f-weapon">Weapon (hex)</label><input id="f-weapon" name="weapon" placeholder="A2719263"></div>
+      </div>
+      <button class="act" id="joinBtn" type="submit">Join server</button>
+      <button class="act quiet" id="leaveBtn" type="button" hidden>Leave server</button>
+      <p class="err" id="err" role="alert"></p>
+    </form>
+
+    <section class="panel" aria-labelledby="h-you">
+      <h2 id="h-you">Your player</h2>
+      <dl>
+        <dt>Server</dt><dd id="v-server">–</dd>
+        <dt>Key</dt><dd id="v-fp">–</dd>
+        <dt>Player id</dt><dd id="v-id">–</dd>
+        <dt>Account</dt><dd id="v-auth">–</dd>
+        <dt>Position</dt><dd id="v-pos">–</dd>
+        <dt>Speed</dt><dd id="v-speed">–</dd>
+        <dt>Weapon</dt><dd id="v-weapon">–</dd>
+        <dt>Vehicle</dt><dd id="v-vehicle">–</dd>
+        <dt>Doing</dt><dd><div class="chips" id="v-flags"></div></dd>
+      </dl>
+      <div style="margin-top:.8rem;display:grid;gap:.4rem">
+        <div class="slider"><label for="s-health">Health</label><input type="range" id="s-health" min="0" max="100" value="100"><output id="o-health">100</output></div>
+        <div class="slider"><label for="s-armour">Armour</label><input type="range" id="s-armour" min="0" max="100" value="0"><output id="o-armour">0</output></div>
+        <div class="slider"><label for="s-cond">Vehicle condition</label><input type="range" id="s-cond" min="0" max="100" value="100"><output id="o-cond">100</output></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="stage">
+    <div class="pad" id="pad" aria-label="Controller">
+      <div class="grip l"></div><div class="grip r"></div>
+      <div class="shell"></div><div class="band"></div>
+      <button class="b sh l2" data-bit="6" aria-label="L2: aim, brake in a vehicle">L2</button>
+      <button class="b sh r2" data-bit="7" aria-label="R2: shoot, throttle in a vehicle">R2</button>
+      <button class="b sh l1" data-bit="4" aria-label="L1: previous weapon">L1</button>
+      <button class="b sh r1" data-bit="5" aria-label="R1: next weapon">R1</button>
+      <button class="b touch" data-bit="17" aria-label="Touchpad: high beam">touchpad · high beam</button>
+      <button class="b small create" data-bit="8" aria-label="Create: debug overlay">Create</button>
+      <button class="b small options" data-bit="9" aria-label="Options: chat">Options</button>
+      <button class="b ps" data-bit="16" aria-label="PS: leave the server">PS</button>
+      <button class="b dp up" data-bit="12" aria-label="D-pad up: lights"><svg viewBox="0 0 10 10"><path d="M5 2 9 8H1z" fill="currentColor"/></svg></button>
+      <button class="b dp down" data-bit="13" aria-label="D-pad down: engine"><svg viewBox="0 0 10 10"><path d="M5 8 9 2H1z" fill="currentColor"/></svg></button>
+      <button class="b dp left" data-bit="14" aria-label="D-pad left: horn"><svg viewBox="0 0 10 10"><path d="M2 5 8 1v8z" fill="currentColor"/></svg></button>
+      <button class="b dp right" data-bit="15" aria-label="D-pad right: siren"><svg viewBox="0 0 10 10"><path d="M8 5 2 1v8z" fill="currentColor"/></svg></button>
+      <button class="b face triangle" data-bit="3" aria-label="Triangle: enter or leave a vehicle"><svg viewBox="0 0 10 10"><path d="M5 1.5 9 8.5H1z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button>
+      <button class="b face circle" data-bit="1" aria-label="Circle: crouch"><svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button>
+      <button class="b face square" data-bit="2" aria-label="Square: reload"><svg viewBox="0 0 10 10"><rect x="1.6" y="1.6" width="6.8" height="6.8" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button>
+      <button class="b face cross" data-bit="0" aria-label="Cross: jump"><svg viewBox="0 0 10 10"><path d="M2 2 8 8M8 2 2 8" stroke="currentColor" stroke-width="1.3"/></svg></button>
+      <div class="stick ls" id="ls" data-bit="10" role="button" tabindex="0" aria-label="Left stick: move; tap for L3, sprint"><div class="knob">L3</div></div>
+      <div class="stick rs" id="rs" data-bit="11" role="button" tabindex="0" aria-label="Right stick: turn and aim; tap for R3, car door"><div class="knob">R3</div></div>
+    </div>
+    <p class="hint">
+      Left stick moves (light push walks, full push runs, tap it for L3 sprint), right stick turns and aims up or down.
+      Cross jumps, Circle crouches, Square reloads, Triangle gets in or out of a car, L2 aims, R2 shoots;
+      in a car R2 is throttle, L2 brake, left stick steers. L1/R1 change weapon. D-pad: up lights, down engine, left horn, right siren;
+      touchpad high beam, R3 door. Options opens the chat, Create the debug view, PS leaves.
+      Keyboard: <kbd>WASD</kbd> move, <kbd>J</kbd><kbd>L</kbd> turn, <kbd>I</kbd><kbd>K</kbd> aim up/down, <kbd>Space</kbd> jump,
+      <kbd>C</kbd> crouch, <kbd>R</kbd> reload, <kbd>F</kbd> car, <kbd>Z</kbd> aim, <kbd>X</kbd> shoot, <kbd>Q</kbd><kbd>E</kbd> weapon,
+      <kbd>Shift</kbd> sprint, <kbd>V</kbd> door, arrows D-pad, <kbd>G</kbd> high beam, <kbd>T</kbd> chat, <kbd>F2</kbd> debug, <kbd>Home</kbd> leave.
+      A connected gamepad works too.
+    </p>
+    <form class="panel" id="chat">
+      <label for="chatText" class="hint" style="margin:0;align-self:center">Chat</label>
+      <input id="chatText" maxlength="255" placeholder="Say something, or /command">
+      <button class="act" type="submit">Send</button>
+    </form>
+    <pre class="panel" id="debug"></pre>
+    <div class="lower">
+      <section class="panel" aria-labelledby="h-players">
+        <h2 id="h-players">Players you see</h2>
+        <div id="players"><p class="empty">Nobody yet.</p></div>
+      </section>
+      <section class="panel" aria-labelledby="h-log">
+        <h2 id="h-log">Chat and events</h2>
+        <ol class="log" id="log" aria-live="polite"><li class="empty">Join a server to see chat and notices here.</li></ol>
+      </section>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const BIT = { CROSS: 0, CIRCLE: 1, SQUARE: 2, TRIANGLE: 3, L1: 4, R1: 5, L2: 6, R2: 7, CREATE: 8, OPTIONS: 9, L3: 10, R3: 11, UP: 12, DOWN: 13, LEFT: 14, RIGHT: 15, PS: 16, TOUCH: 17 };
+const KEYS = { Space: BIT.CROSS, KeyC: BIT.CIRCLE, KeyR: BIT.SQUARE, KeyF: BIT.TRIANGLE, KeyQ: BIT.L1, KeyE: BIT.R1, KeyZ: BIT.L2, KeyX: BIT.R2,
+  F2: BIT.CREATE, KeyT: BIT.OPTIONS, ShiftLeft: BIT.L3, ShiftRight: BIT.L3, KeyV: BIT.R3, ArrowUp: BIT.UP, ArrowDown: BIT.DOWN,
+  ArrowLeft: BIT.LEFT, ArrowRight: BIT.RIGHT, Home: BIT.PS, KeyG: BIT.TOUCH };
+const AXES = { KeyW: [1, 1], KeyS: [1, -1], KeyD: [0, 1], KeyA: [0, -1], KeyL: [2, 1], KeyJ: [2, -1], KeyI: [3, 1], KeyK: [3, -1] };
+
+const touchHeld = new Map();  // pointerId -> bit
+const keysDown = new Set();
+const pulses = new Map();     // bit -> until (ms), for stick taps
+const sticks = { ls: [0, 0], rs: [0, 0] };
+let prevBits = 0, joined = false, busy = false, lastStatus = null, lastLog = "";
+
+// A click can be shorter than one 50 ms send: keep every press visible for at least two sends.
+function latch(bit) { pulses.set(bit, Math.max(pulses.get(bit) || 0, performance.now() + 110)); }
+function post(path, body) {
+  return fetch(path, { method: "POST", headers: { "X-NGM": "1", "Content-Type": "text/plain" }, body });
+}
+
+// ---- input sources ----
+for (const el of document.querySelectorAll(".b")) {
+  const bit = +el.dataset.bit;
+  el.addEventListener("pointerdown", (e) => { e.preventDefault(); el.setPointerCapture(e.pointerId); touchHeld.set(e.pointerId, bit); latch(bit); });
+  const up = (e) => touchHeld.delete(e.pointerId);
+  el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up); el.addEventListener("lostpointercapture", up);
+  // keyboard on a focused on-screen button: hold while Space/Enter is down
+  el.addEventListener("keydown", (e) => { if ((e.code === "Space" || e.code === "Enter") && !e.repeat) { e.preventDefault(); e.stopPropagation(); touchHeld.set("k" + bit, bit); latch(bit); } });
+  el.addEventListener("keyup", (e) => { if (e.code === "Space" || e.code === "Enter") { e.preventDefault(); e.stopPropagation(); touchHeld.delete("k" + bit); } });
+  el.addEventListener("click", (e) => e.preventDefault());
+}
+for (const id of ["ls", "rs"]) {
+  const el = $(id), knob = el.firstElementChild, bit = +el.dataset.bit;
+  let pid = null, t0 = 0, moved = 0;
+  const set = (x, y) => { sticks[id] = [x, y]; };
+  el.addEventListener("pointerdown", (e) => { e.preventDefault(); if (pid !== null) return; pid = e.pointerId; el.setPointerCapture(pid); t0 = performance.now(); moved = 0; move(e); });
+  const move = (e) => {
+    if (e.pointerId !== pid) return;
+    const r = el.getBoundingClientRect(), rad = r.width / 2;
+    let x = (e.clientX - r.left - rad) / rad, y = -(e.clientY - r.top - rad) / rad;
+    const m = Math.hypot(x, y); if (m > 1) { x /= m; y /= m; }
+    moved = Math.max(moved, Math.hypot(x, y)); set(x, y);
+  };
+  const end = (e) => {
+    if (e.pointerId !== pid) return;
+    pid = null; set(0, 0);
+    if (performance.now() - t0 < 250 && moved < 0.3) pulses.set(bit, performance.now() + 150); // a tap = L3/R3
+  };
+  el.addEventListener("pointermove", move); el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
+  el.addEventListener("keydown", (e) => { if ((e.code === "Space" || e.code === "Enter") && !e.repeat) { e.preventDefault(); e.stopPropagation(); pulses.set(bit, performance.now() + 150); } });
+  el._knob = knob;
+}
+function typing(e) { return e.target instanceof Element && e.target.matches("input:not([type=range]), textarea"); }
+addEventListener("keydown", (e) => {
+  if (typing(e)) { if (e.code === "Escape") closeChat(); return; }
+  if (e.code in KEYS || e.code in AXES) { e.preventDefault(); keysDown.add(e.code); if (e.code in KEYS && !e.repeat) latch(KEYS[e.code]); }
+});
+addEventListener("keyup", (e) => { if (keysDown.delete(e.code)) e.preventDefault(); });
+addEventListener("blur", () => { keysDown.clear(); touchHeld.clear(); });
+
+function gather() {
+  let bits = 0, axes = [0, 0, 0, 0], l2 = 0, r2 = 0;
+  for (const b of touchHeld.values()) bits |= 1 << b;
+  for (const k of keysDown) if (k in KEYS) bits |= 1 << KEYS[k];
+  const now = performance.now();
+  for (const [b, until] of pulses) { if (until > now) bits |= 1 << b; else pulses.delete(b); }
+  const ka = [0, 0, 0, 0];
+  for (const k of keysDown) if (k in AXES) ka[AXES[k][0]] += AXES[k][1];
+  const pick = (a, b) => (Math.abs(b) > Math.abs(a) ? b : a);
+  axes = [pick(sticks.ls[0], ka[0]), pick(sticks.ls[1], ka[1]), pick(sticks.rs[0], ka[2]), pick(sticks.rs[1], ka[3])];
+  for (const gp of navigator.getGamepads ? navigator.getGamepads() : []) {
+    if (!gp || gp.mapping !== "standard") continue;
+    gp.buttons.forEach((b, i) => { if (i < 18 && b.pressed) bits |= 1 << i; });
+    const g = [gp.axes[0], -gp.axes[1], gp.axes[2], -gp.axes[3]].map((v) => (Math.abs(v) < 0.12 ? 0 : v));
+    axes = axes.map((v, i) => pick(v, g[i]));
+    l2 = Math.max(l2, gp.buttons[6] ? gp.buttons[6].value : 0); r2 = Math.max(r2, gp.buttons[7] ? gp.buttons[7].value : 0);
+  }
+  return { bits, axes: axes.map((v) => Math.max(-1, Math.min(1, v))), l2, r2 };
+}
+
+// ---- page-only buttons ----
+function openChat() { $("chat").classList.add("open"); $("chatText").focus(); }
+function closeChat() { $("chat").classList.remove("open"); $("chatText").blur(); }
+function pageButtons(pressed) {
+  if (pressed & (1 << BIT.OPTIONS)) $("chat").classList.contains("open") ? closeChat() : openChat();
+  if (pressed & (1 << BIT.CREATE)) $("debug").classList.toggle("open");
+  if (pressed & (1 << BIT.PS) && joined) leave();
+}
+
+// ---- rendering ----
+function draw(inp) {
+  for (const el of document.querySelectorAll("[data-bit]")) el.classList.toggle("on", !!(inp.bits & (1 << +el.dataset.bit)));
+  const pos = { ls: [inp.axes[0], inp.axes[1]], rs: [inp.axes[2], inp.axes[3]] };
+  for (const id of ["ls", "rs"]) {
+    const [x, y] = pos[id];
+    $(id)._knob.style.transform = `translate(${x * 30}%, ${-y * 30}%)`;
+    if (x || y) $(id).classList.add("on");
+  }
+}
+const STATE_TEXT = { idle: "Not joined", connecting: "Connecting…", login: "Logging in…", connected: "Connected", disconnected: "Disconnected" };
+function render(s) {
+  lastStatus = s;
+  $("serverLine").textContent = `Server: ${s.address}:${s.port}`;
+  joined = s.state !== "idle";
+  const pill = $("pill");
+  pill.textContent = STATE_TEXT[s.state] + (s.state === "connected" ? ` as ${s.auth || s.name}` : s.state === "disconnected" && s.error ? `: ${s.error}` : "");
+  pill.className = "pill " + (s.state === "connected" ? "connected" : s.state === "disconnected" ? "bad" : s.state === "idle" ? "" : "busy");
+  if (!busy) { $("joinBtn").disabled = false; $("joinBtn").textContent = joined ? "Join again as a new player" : "Join server"; }
+  $("leaveBtn").hidden = !joined;
+  $("err").textContent = s.error && s.state !== "disconnected" ? s.error : s.state === "disconnected" ? `Disconnected: ${s.error}. Join again to retry.` : "";
+  const set = (id, v) => { $(id).textContent = v; };
+  if (s.pos) {
+    set("v-server", s.server || "–"); set("v-fp", s.fingerprint || "–"); set("v-id", s.id ? `#${s.id}, ${s.ping} ms` : "–");
+    set("v-auth", s.auth || "–");
+    set("v-pos", s.pos.map((v) => v.toFixed(1)).join("  ") + `  heading ${(s.heading * 180 / Math.PI).toFixed(0)}°`);
+    set("v-speed", `${s.speed.toFixed(1)} m/s` + (s.aim ? `, aim ${(s.aim * 180 / Math.PI).toFixed(0)}°` : ""));
+    set("v-weapon", s.weapon === "00000000" ? "unarmed" : s.weapon);
+    set("v-vehicle", /^0+$/.test(s.vehicle) ? "on foot" : s.vehicle);
+    const chips = $("v-flags"); chips.replaceChildren();
+    for (const f of s.flags ? s.flags.split(",") : ["standing"]) { const c = document.createElement("span"); c.className = "chip"; c.textContent = f; chips.append(c); }
+    const pl = $("players");
+    if (!s.players.length) pl.replaceChildren(Object.assign(document.createElement("p"), { className: "empty", textContent: "Nobody yet." }));
+    else {
+      const t = document.createElement("table"), head = t.insertRow();
+      for (const h of ["Player", "Position", "Doing"]) { const th = document.createElement("th"); th.textContent = h; head.append(th); }
+      for (const p of s.players) {
+        const r = t.insertRow();
+        r.insertCell().textContent = `#${p.id} ${p.name} (${p.platform})`;
+        r.insertCell().textContent = p.pos.map((v) => v.toFixed(0)).join(" ");
+        r.insertCell().textContent = p.flags || "–";
+      }
+      pl.replaceChildren(t);
+    }
+  }
+  const logText = s.log.join("\n");
+  if (logText !== lastLog) {
+    lastLog = logText;
+    const ol = $("log"); ol.replaceChildren();
+    for (const line of s.log) { const li = document.createElement("li"); li.textContent = line; ol.append(li); }
+    ol.scrollTop = ol.scrollHeight;
+  }
+  if ($("debug").classList.contains("open")) $("debug").textContent = JSON.stringify(s, null, 1);
+}
+function showError(msg) { $("err").textContent = msg; $("pill").textContent = "No connection to ngm-sim"; $("pill").className = "pill bad"; }
+
+// ---- loop: input at 20 Hz while joined, status otherwise ----
+let inflight = false, tick = 0;
+setInterval(async () => {
+  const inp = gather();
+  const pressed = inp.bits & ~prevBits; prevBits = inp.bits;
+  draw(inp); pageButtons(pressed);
+  if (inflight || (!joined && tick++ % 10)) return;
+  inflight = true;
+  try {
+    const val = (id) => $(id).value;
+    const r = joined
+      ? await post("/api/input", `${inp.axes.map((v) => v.toFixed(3)).join(" ")} ${inp.l2.toFixed(3)} ${inp.r2.toFixed(3)} ${inp.bits >>> 0} ${val("s-health")} ${val("s-armour")} ${val("s-cond")}`)
+      : await fetch("/api/status");
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    render(await r.json());
+  } catch (e) { showError(`ngm-sim does not answer (${e.message}). Is it still running?`); }
+  inflight = false;
+}, 50);
+
+for (const id of ["health", "armour", "cond"]) $("s-" + id).addEventListener("input", () => { $("o-" + id).textContent = $("s-" + id).value; });
+
+$("joinForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  document.activeElement.blur(); // Space must jump, not press the button again
+  busy = true; $("joinBtn").disabled = true; $("joinBtn").textContent = "Joining…";
+  try {
+    const r = await post("/api/join", new URLSearchParams(new FormData(e.target)).toString());
+    render(await r.json());
+  } catch (err) { showError(`Could not reach ngm-sim (${err.message}).`); }
+  busy = false;
+});
+async function leave() { try { render(await (await post("/api/leave", "")).json()); } catch (err) { showError(err.message); } }
+$("leaveBtn").addEventListener("click", leave);
+$("chat").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = $("chatText").value.trim();
+  if (!text) return;
+  try { render(await (await post("/api/chat", text)).json()); $("chatText").value = ""; } catch (err) { showError(err.message); }
+});
+</script>
+</body>
+</html>

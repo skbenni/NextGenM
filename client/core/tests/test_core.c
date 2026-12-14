@@ -6,6 +6,7 @@
 #include "ngm_sha256.h"
 #include "ngm_value.h"
 #include "ngm_script.h"
+#include "ngm_pad.h"
 #include <time.h>
 
 #include <math.h>
@@ -739,6 +740,106 @@ static void test_crypto(void) {
     CHECK(ngm_random(s1, 32) == 0 && ngm_random(s2, 32) == 0 && memcmp(s1, s2, 32) != 0);
 }
 
+static void test_pad(void) {
+    const float at[3] = {100, 200, 30};
+    ngm_pad p;
+    ngm_pad_input in;
+    ngm_player_state s;
+    int i;
+    memset(&in, 0, sizeof(in));
+    in.health = 100; in.armour = 50; in.vehicle_condition = 100;
+    ngm_pad_init(&p, at, 0, 0, 0);
+    ngm_pad_step(&p, &in, 0.05f, &s);
+    CHECK(s.flags == 0 && s.weapon == 0 && s.health == 100 && s.armour == 50 && s.pos[0] == 100 && ngm_state_is_valid(&s));
+    /* full stick forward (heading 0 = +x): run; light stick: walk; L3: sprint */
+    in.ly = 1;
+    for (i = 0; i < 10; i++) ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(fabsf(s.vel[0] - NGM_LOCO_RUN_SPEED) < 0.01f && fabsf(s.vel[1]) < 0.01f && fabsf(s.pos[0] - (100 + NGM_LOCO_RUN_SPEED)) < 0.05f);
+    in.buttons = NGM_PAD_L3;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK((s.flags & NGM_FLAG_SPRINTING) && fabsf(s.vel[0] - NGM_LOCO_SPRINT_SPEED) < 0.01f);
+    in.buttons = 0; in.ly = 0; /* letting go of the stick ends sprinting */
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    in.ly = 0.4f;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(fabsf(s.vel[0] - NGM_LOCO_WALK_SPEED) < 0.01f && !(s.flags & NGM_FLAG_SPRINTING));
+    /* stick right = move to -y (right of +x in a counter-clockwise frame) */
+    in.ly = 0; in.lx = 1;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.vel[1] < -4.0f && fabsf(s.vel[0]) < 0.01f);
+    in.lx = 0;
+    /* right stick right turns clockwise */
+    in.rx = 1;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.heading < -0.2f);
+    in.rx = 0;
+    /* jump, crouch toggle, reload needs a weapon, R1 next weapon */
+    in.buttons = NGM_PAD_CROSS | NGM_PAD_CIRCLE | NGM_PAD_SQUARE;
+    ngm_pad_step(&p, &in, 0.05f, &s);
+    CHECK((s.flags & NGM_FLAG_JUMPING) && (s.flags & NGM_FLAG_CROUCHING) && !(s.flags & NGM_FLAG_RELOADING) && s.pos[2] > 30);
+    in.buttons = 0;
+    for (i = 0; i < 10; i++) ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(!(s.flags & NGM_FLAG_JUMPING) && (s.flags & NGM_FLAG_CROUCHING) && s.pos[2] == 30);
+    in.buttons = NGM_PAD_CIRCLE | NGM_PAD_R1;
+    ngm_pad_step(&p, &in, 0.05f, &s);
+    CHECK(!(s.flags & NGM_FLAG_CROUCHING) && s.weapon == NGM_PAD_PISTOL);
+    in.buttons = NGM_PAD_SQUARE | NGM_PAD_R2;
+    ngm_pad_step(&p, &in, 0.05f, &s);
+    CHECK((s.flags & NGM_FLAG_RELOADING) && !(s.flags & NGM_FLAG_SHOOTING));
+    in.buttons = 0;
+    for (i = 0; i < 20; i++) ngm_pad_step(&p, &in, 0.1f, &s);
+    /* aim (L2) with pitch from the right stick, shoot (R2) */
+    in.buttons = NGM_PAD_L2 | NGM_PAD_R2; in.ry = 1;
+    for (i = 0; i < 20; i++) ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK((s.flags & NGM_FLAG_AIMING) && (s.flags & NGM_FLAG_SHOOTING) && fabsf(s.aim_pitch - 1.2f) < 0.001f && ngm_state_is_valid(&s));
+    in.buttons = 0; in.ry = 0;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.aim_pitch == 0 && !(s.flags & (NGM_FLAG_AIMING | NGM_FLAG_SHOOTING)));
+    /* L1 wraps around the weapon list: pistol -> unarmed -> pistol (no third weapon) */
+    in.buttons = NGM_PAD_L1; ngm_pad_step(&p, &in, 0.1f, &s);
+    in.buttons = 0; ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.weapon == 0);
+    in.buttons = NGM_PAD_L1; ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.weapon == NGM_PAD_PISTOL);
+    /* Triangle: into the default car, engine on; R2 accelerates up to the cap */
+    in.buttons = NGM_PAD_TRIANGLE; p.heading = 0;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK((s.flags & NGM_FLAG_IN_VEHICLE) && s.vehicle_model == NGM_PAD_DEFAULT_CAR && s.seat == NGM_SEAT_DRIVER &&
+          s.vehicle_owner == 0 && s.vehicle_flags == NGM_VEH_ENGINE_ON && s.vehicle_body == 100);
+    in.buttons = NGM_PAD_R2;
+    for (i = 0; i < 100; i++) ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(fabsf(s.vel[0] - NGM_PAD_MAX_CAR_SPEED) < 0.01f && ngm_state_is_valid(&s));
+    /* steering, lights, siren, high beam, door, horn held */
+    in.lx = 1; in.buttons = NGM_PAD_R2 | NGM_PAD_UP | NGM_PAD_RIGHT | NGM_PAD_TOUCHPAD | NGM_PAD_R3 | NGM_PAD_LEFT;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.heading < 0 && s.vehicle_flags == (NGM_VEH_ENGINE_ON | NGM_VEH_LIGHTS | NGM_VEH_SIREN | NGM_VEH_HIGH_BEAM |
+                                               NGM_VEH_DOOR_OPEN | NGM_VEH_HORN));
+    in.lx = 0; in.buttons = NGM_PAD_L2;
+    for (i = 0; i < 40; i++) ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.vel[0] < 0 && !(s.vehicle_flags & NGM_VEH_HORN)); /* braked, then reversing */
+    /* wrecked: destroyed, engine off; dead; Triangle out again */
+    in.buttons = 0; in.vehicle_condition = 0;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK((s.vehicle_flags & NGM_VEH_DESTROYED) && !(s.vehicle_flags & NGM_VEH_ENGINE_ON) && s.vehicle_body == 0);
+    in.buttons = NGM_PAD_TRIANGLE; in.vehicle_condition = 100;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(!(s.flags & NGM_FLAG_IN_VEHICLE) && s.vel[0] == 0);
+    in.buttons = 0; in.health = 0; in.ly = 1;
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK((s.flags & NGM_FLAG_DEAD) && s.health == 0 && s.vel[0] == 0 && s.vel[1] == 0);
+    /* garbage input stays valid */
+    in.health = 250; in.lx = NAN; in.ly = 1e30f;
+    ngm_pad_step(&p, &in, 1e9f, &s);
+    CHECK(s.health == 100 && ngm_state_is_valid(&s));
+    /* a custom weapon is the third entry and the starting one */
+    ngm_pad_init(&p, at, 0, 0x1234, 0xDEADBEEFu);
+    memset(&in, 0, sizeof(in));
+    ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.weapon == 0xDEADBEEFu && p.car_model == 0x1234);
+    in.buttons = NGM_PAD_R1; ngm_pad_step(&p, &in, 0.1f, &s);
+    CHECK(s.weapon == 0);
+}
+
 int main(void) {
     if (ngm_net_init() != NGM_OK) return 2;
     test_wire_layout();
@@ -754,6 +855,7 @@ int main(void) {
     test_menu_flow();
     test_loco();
     test_drive();
+    test_pad();
     ngm_net_shutdown();
     if (failures) {
         fprintf(stderr, "%d test(s) failed\n", failures);
