@@ -7,6 +7,7 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ### Added
 - The official central account server runs at `195.20.239.157` (UDP 27460 for consoles; website API at `https://195-20-239-157.sslip.io`). Clients use it and pin its key; game servers accept its tickets by default. Deploy files: `deploy/central/` (systemd unit, nginx block).
+- Account names that pass for staff (admin, owner, developer, moderator, NextGenM, ...; also "Adm1n", "Dev_Benni") can't be registered.
 
 ### Fixed
 - PS5 launcher: the character-name step was blocked while connected (only Circle reached the menu); the menu now always takes the buttons.
