@@ -102,6 +102,13 @@ let token = sessionStorage.getItem("ngm-token"), register = false, accountName =
 
 function say(el, text, ok) { el.textContent = text; el.className = "msg " + (ok ? "ok" : "err"); }
 function view(name) { for (const id of ["signin", "mine", "offline"]) $(id).hidden = id !== name; }
+// The server forgets website logins when it restarts: back to the sign-in form instead of a dead end.
+function expired(e) {
+  if (e.status !== 401 || e.message !== "Please log in") return false;
+  sessionStorage.removeItem("ngm-token"); token = null; setMode(false); view("signin");
+  say($("signin-msg"), "Your login has expired. Please log in again.");
+  return true;
+}
 
 function setMode(r) {
   register = r;
@@ -153,7 +160,7 @@ async function load() {
     box.querySelectorAll("button[data-id]").forEach((b) => (b.onclick = async () => {
       if (!confirm("Remove this server from the official list?")) return;
       try { await api("/api/servers/" + encodeURIComponent(b.dataset.id), { method: "DELETE", token }); await load(); }
-      catch (e) { say($("add-msg"), e.message); }
+      catch (e) { if (!expired(e)) say($("add-msg"), e.message); }
     }));
   }
 }
@@ -165,7 +172,7 @@ $("add-form").onsubmit = async (e) => {
   if (!body.name || !body.host) return say(msg, "Enter a name and an address.");
   if (!Number.isInteger(port) || port < 1 || port > 65535) return say(msg, "The port is a number from 1 to 65535.");
   try { await api("/api/servers", { method: "POST", body, token }); $("add-form").reset(); $("s-port").value = 27450; await load(); say($("add-msg"), "Server added. It's on the official list now.", true); }
-  catch (err) { say(msg, err.message); }
+  catch (err) { if (!expired(err)) say(msg, err.message); }
 };
 
 $("pw-form").onsubmit = async (e) => {
@@ -175,7 +182,7 @@ $("pw-form").onsubmit = async (e) => {
   try {
     await api("/api/password", { method: "POST", token, body: { old_key: await accountKey(accountName, $("old").value), new_key: await accountKey(accountName, nw) } });
     $("pw-form").reset(); say(msg, "Password changed. Use the new one on your console too.", true);
-  } catch (err) { say(msg, err.message); }
+  } catch (err) { if (!expired(err)) say(msg, err.message); }
 };
 
 $("logout").onclick = async () => {
