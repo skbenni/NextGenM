@@ -41,7 +41,7 @@ impl From<Error> for ApiError {
             Error::NameTaken => StatusCode::CONFLICT,
             Error::NotFound => StatusCode::NOT_FOUND,
             Error::TooMany => StatusCode::FORBIDDEN,
-            Error::InvalidName | Error::Invalid(_) => StatusCode::BAD_REQUEST,
+            Error::InvalidName | Error::Reserved | Error::Invalid(_) => StatusCode::BAD_REQUEST,
         };
         ApiError(code, e.text())
     }

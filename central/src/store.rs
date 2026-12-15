@@ -59,6 +59,8 @@ pub enum Error {
     Unknown,
     NameTaken,
     InvalidName,
+    /// Sounds like staff (admin, owner, developer, ...): nobody may take it.
+    Reserved,
     /// A server entry is not valid; the text says why.
     Invalid(&'static str),
     NotFound,
@@ -73,6 +75,7 @@ impl Error {
             Error::Unknown => "No account with this name – create one",
             Error::NameTaken => "This name is taken",
             Error::InvalidName => "Account names: 3–24 letters, digits, _ or -",
+            Error::Reserved => "This name is reserved, please choose another",
             Error::Invalid(t) => t,
             Error::NotFound => "Not found",
             Error::TooMany => "You have the most servers allowed on the list",
@@ -173,6 +176,9 @@ impl Store {
     pub fn register(&mut self, name: &str, key: &[u8; 32], now: u64) -> Result<Account, Error> {
         if !is_valid_account_name(name) {
             return Err(Error::InvalidName);
+        }
+        if is_reserved_name(name) {
+            return Err(Error::Reserved);
         }
         if self.find(name).is_some() {
             return Err(Error::NameTaken);
@@ -347,6 +353,53 @@ pub fn is_valid_host(h: &str) -> bool {
         })
 }
 
+/// Names that would pass for the project's staff. Long words count anywhere
+/// in the name, also written with digits ("Adm1n"); short ones only as a part
+/// of their own between `_`, `-` or digits ("Dev_Benni", not "Devin").
+fn is_reserved_name(name: &str) -> bool {
+    const ANYWHERE: [&str; 11] = [
+        "admin",
+        "owner",
+        "developer",
+        "moderator",
+        "nextgenm",
+        "official",
+        "support",
+        "staff",
+        "rockstar",
+        "system",
+        "founder",
+    ];
+    const WHOLE_PART: [&str; 10] = [
+        "dev", "devs", "mod", "mods", "gm", "root", "team", "ceo", "owner", "op",
+    ];
+    let unleet: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            '0' => Some('o'),
+            '1' => Some('i'),
+            '3' => Some('e'),
+            '4' => Some('a'),
+            '5' => Some('s'),
+            '7' => Some('t'),
+            '_' | '-' => None,
+            c => Some(c),
+        })
+        .collect();
+    // "1" also stands for "l" (Deve1oper)
+    let unleet_l = unleet.replace('i', "l");
+    if ANYWHERE
+        .iter()
+        .any(|w| unleet.contains(w) || unleet_l.contains(w))
+    {
+        return true;
+    }
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|part| WHOLE_PART.contains(&part))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +408,42 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ngm-central-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d.join("central.json")
+    }
+
+    #[test]
+    fn reserved_names() {
+        for n in [
+            "Admin",
+            "xXAdminXx",
+            "Adm1n",
+            "SERVER_OWNER",
+            "Owner",
+            "Developer",
+            "Deve1oper",
+            "Dev_Benni",
+            "benni-dev",
+            "Mod",
+            "Mod42",
+            "NextGenM",
+            "NextGenM_Team",
+            "Support",
+            "GM",
+            "root",
+            "Moderator",
+            "Staff",
+        ] {
+            assert!(is_reserved_name(n), "{n} should be reserved");
+        }
+        for n in [
+            "Benni", "Devin", "Modesty", "Gmail", "Rooted", "Teamo", "Opal", "Leo_Kane",
+        ] {
+            assert!(!is_reserved_name(n), "{n} should be allowed");
+        }
+        let mut s = Store::load_for_tests(tmp("reserved"));
+        assert_eq!(
+            s.register("Admin", &[1; 32], 1).unwrap_err(),
+            Error::Reserved
+        );
     }
 
     #[test]
