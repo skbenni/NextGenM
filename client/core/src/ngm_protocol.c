@@ -168,6 +168,48 @@ int ngm_encode_msg_auth(uint8_t *buf, size_t cap, uint8_t mode, const char *acco
     return w_done(&w);
 }
 
+int ngm_encode_msg_auth_ticket(uint8_t *buf, size_t cap, const uint8_t *ticket, size_t ticket_len, const uint8_t proof[32]) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || !ticket || !proof || ticket_len == 0 || ticket_len > NGM_MAX_TICKET_LEN) return NGM_ERR_ARG;
+    w_u8(&w, NGM_MSG_AUTH_TICKET);
+    w_u16(&w, (uint16_t)ticket_len);
+    w_bytes(&w, ticket, ticket_len);
+    w_bytes(&w, proof, 32);
+    return w_done(&w);
+}
+
+int ngm_encode_msg_character(uint8_t *buf, size_t cap, const char *first, const char *last) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || !first || !last) return NGM_ERR_ARG;
+    w_u8(&w, NGM_MSG_CHARACTER);
+    w_str(&w, first);
+    w_str(&w, last);
+    return w_done(&w);
+}
+
+int ngm_encode_account_login(uint8_t *buf, size_t cap, uint32_t request_id, uint8_t op, const char *account,
+                             const uint8_t key[32], const uint8_t holder[32]) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || !account || !key || !holder || op > NGM_ACCOUNT_REGISTER) return NGM_ERR_ARG;
+    w_header(&w, NGM_PKT_ACCOUNT);
+    w_u32(&w, request_id);
+    w_u8(&w, op);
+    w_str(&w, account);
+    w_bytes(&w, key, 32);
+    w_bytes(&w, holder, 32);
+    return w_done(&w);
+}
+
+int ngm_encode_account_list(uint8_t *buf, size_t cap, uint32_t request_id, uint16_t start) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf) return NGM_ERR_ARG;
+    w_header(&w, NGM_PKT_ACCOUNT);
+    w_u32(&w, request_id);
+    w_u8(&w, NGM_ACCOUNT_LIST);
+    w_u16(&w, start);
+    return w_done(&w);
+}
+
 int ngm_encode_msg_files_ready(uint8_t *buf, size_t cap, uint16_t ok, uint16_t failed) {
     wr w = {buf, cap, 0, 0};
     if (!buf) return NGM_ERR_ARG;
@@ -322,6 +364,34 @@ int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_ve
         out->u.ack.next = r_u16(&r);
         out->u.ack.mask = r_u32(&r);
         break;
+    case NGM_PKT_ACCOUNT_REPLY:
+        out->u.account_reply.request_id = r_u32(&r);
+        out->u.account_reply.op = r_u8(&r);
+        out->u.account_reply.status = r_u8(&r);
+        if (out->u.account_reply.op == NGM_ACCOUNT_LIST) {
+            out->u.account_reply.total = r_u16(&r);
+            n = r_u8(&r);
+            if (n > NGM_MAX_LIST_ENTRIES) return NGM_ERR_COUNT;
+            out->u.account_reply.count = (uint8_t)n;
+            for (i = 0; i < n; i++) {
+                ngm_listed_server *e = &out->u.account_reply.entries[i];
+                r_str(&r, e->name, sizeof(e->name));
+                r_str(&r, e->host, sizeof(e->host));
+                e->port = r_u16(&r);
+                e->flags = r_u8(&r);
+            }
+        } else if (out->u.account_reply.op <= NGM_ACCOUNT_REGISTER) {
+            out->u.account_reply.account_id = r_u32(&r);
+            r_str(&r, out->u.account_reply.account, sizeof(out->u.account_reply.account));
+            r_str(&r, out->u.account_reply.message, sizeof(out->u.account_reply.message));
+            n = r_u16(&r);
+            if (n > NGM_MAX_TICKET_LEN) return NGM_ERR_COUNT;
+            out->u.account_reply.ticket_len = (uint16_t)n;
+            r_copy(&r, out->u.account_reply.ticket, n);
+        } else {
+            return NGM_ERR_TYPE;
+        }
+        break;
     default:
         return NGM_ERR_TYPE;
     }
@@ -386,6 +456,10 @@ int ngm_decode_message(const uint8_t *buf, size_t len, ngm_message *out) {
         r_str(&r, out->u.auth_result.account, sizeof(out->u.auth_result.account));
         r_str(&r, out->u.auth_result.message, sizeof(out->u.auth_result.message));
         break;
+    case NGM_MSG_CHARACTER_ASK:
+        out->u.character_ask.status = r_u8(&r);
+        r_str(&r, out->u.character_ask.text, sizeof(out->u.character_ask.text));
+        break;
     default:
         return NGM_ERR_TYPE;
     }
@@ -420,6 +494,23 @@ int ngm_account_name_is_valid(const char *n) {
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
     }
     return 1;
+}
+
+int ngm_character_part_is_valid(const char *p) {
+    size_t i, len, chars = 0;
+    int prev_letter = 0;
+    if (!p) return 0;
+    len = strlen(p);
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        int letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80;
+        if (!letter && c != ' ' && c != '-' && c != '\'') return 0;
+        if (i == 0 && !letter) return 0;
+        if (!letter && !prev_letter) return 0; /* no "--" or "  " */
+        if ((c & 0xC0) != 0x80) chars++;        /* count UTF-8 characters, not bytes */
+        prev_letter = letter;
+    }
+    return chars >= 2 && chars <= 16 && prev_letter;
 }
 
 int ngm_chat_is_valid(const char *text) {

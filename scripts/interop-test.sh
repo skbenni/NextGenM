@@ -4,9 +4,11 @@
 #   2. modded server: logo in the server list, example resources (scripts,
 #      chat commands, events, teleport), file downloads with SHA-256 check
 #   3. the same download through a proxy that loses 20 % of all packets
-# Usage: scripts/interop-test.sh <ngm-server> <ngm-sim>
+#   4. encryption, 5. central accounts (tickets, character names, launcher hand-over)
+# Sections 1–4 use server accounts (accounts = "local"); 5 the central server.
+# Usage: scripts/interop-test.sh <ngm-server> <ngm-sim> <ngm-central>
 set -euo pipefail
-SERVER="$1"; SIM="$2"
+SERVER="$1"; SIM="$2"; CENTRAL="$3"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$(mktemp -d)"
 PIDS=()
@@ -17,7 +19,7 @@ rc=0
 fail() { echo "FAIL: $*"; rc=1; }
 
 # ------------------------------------------------------------ 1. standard
-printf 'port = 27499\nname = "CI"\ndata_dir = "%s"\n' "$LOG/standard-data" > "$LOG/standard.toml"
+printf 'port = 27499\nname = "CI"\naccounts = "local"\ndata_dir = "%s"\n' "$LOG/standard-data" > "$LOG/standard.toml"
 "$SERVER" --config "$LOG/standard.toml" > "$LOG/standard.log" 2>&1 &
 PIDS+=($!)
 sleep 1
@@ -49,6 +51,8 @@ head -c 5000 /dev/urandom >> "$LOG/modded/logo.png"
 cat > "$LOG/modded/server.toml" <<TOML
 mode = "modded"
 port = 27498
+accounts = "local"
+character_names = false
 admin_password = "ci-admin-pass"
 data_dir = "data"
 name = "CI Modded"
@@ -104,7 +108,7 @@ sleep 0.5
 # ------------------------------------------------------------ 4. encryption and sync
 # Everything after joining is encrypted: a password, a chat line and an
 # admin password must not appear in what goes over the wire.
-printf 'port = 27496\nname = "CI Secure"\nadmin_password = "geheim-admin-77"\ndata_dir = "%s"\n' "$LOG/secure-data" > "$LOG/secure.toml"
+printf 'port = 27496\nname = "CI Secure"\naccounts = "local"\nadmin_password = "geheim-admin-77"\ndata_dir = "%s"\n' "$LOG/secure-data" > "$LOG/secure.toml"
 "$SERVER" --config "$LOG/secure.toml" > "$LOG/secure.log" 2>&1 &
 SECURE=$!; PIDS+=("$SECURE")
 python3 "$ROOT/scripts/lossy_proxy.py" 27495 27496 0 14 "$LOG/wire.bin" > "$LOG/proxy2.log" &
@@ -148,7 +152,47 @@ grep -q "server's key changed" "$LOG/s3.log" || fail "no warning about the chang
 "$SIM" join "127.0.0.1:27496" Lucia --seconds 3 --known "$LOG/known.txt" --password "sehr-geheim-99" > "$LOG/s4.log" 2>&1 \
   || fail "join after trusting the new key"
 
-for f in query.log a.log b.log menu.log wrongpw.log standard.log mquery.log ma.log mb.log mc.log admin.log victim.log victim2.log modded.log s1.log s2.log s3.log secure.log; do
+# ------------------------------------------------------------ 5. central accounts
+"$CENTRAL" --data "$LOG/central" --print-keys > "$LOG/keys.txt"
+CKEY=$(head -1 "$LOG/keys.txt" | awk '{print $NF}')
+"$CENTRAL" --data "$LOG/central" --udp 127.0.0.1:27490 --http 127.0.0.1:27489 > "$LOG/central.log" 2>&1 &
+PIDS+=($!)
+mkdir -p "$LOG/cmod"
+cp -r "$ROOT/deploy/resources" "$LOG/cmod/resources"
+printf 'mode = "modded"\nport = 27488\nname = "CI Central"\ndata_dir = "data"\ncentral_key = "%s"\n' "$CKEY" > "$LOG/cmod/server.toml"
+"$SERVER" --config "$LOG/cmod/server.toml" > "$LOG/cmod.log" 2>&1 &
+PIDS+=($!)
+printf 'port = 27487\nname = "CI Central Std"\ndata_dir = "%s"\ncentral_key = "%s"\n' "$LOG/cstd-data" "$CKEY" > "$LOG/cstd.toml"
+"$SERVER" --config "$LOG/cstd.toml" > "$LOG/cstd.log" 2>&1 &
+PIDS+=($!)
+sleep 1
+# one account (created on the first login) for both servers; a name only on the modded one
+"$SIM" join "127.0.0.1:27488" Lucia --central 127.0.0.1:27490 --password "lucia-pw-1" --character "Lucia Caminos" \
+  --seconds 4 --cache "$LOG/cache-d" > "$LOG/c1.log" 2>&1 || fail "central: modded join"
+grep -q "Account created" "$LOG/c1.log" || fail "central: account not created"
+grep -q "\[character\] Lucia Caminos" "$LOG/c1.log" || fail "central: character name not accepted"
+"$SIM" join "127.0.0.1:27487" Lucia --central 127.0.0.1:27490 --password "lucia-pw-1" --seconds 3 > "$LOG/c2.log" 2>&1 \
+  || fail "central: standard join with the same account"
+grep -q "Logged in" "$LOG/c2.log" || fail "central: second login"
+grep -q "\[character\]" "$LOG/c2.log" && fail "central: a standard server asked for a character"
+"$SIM" join "127.0.0.1:27487" Lucia --central 127.0.0.1:27490 --password "wrong-pw-1" --seconds 2 > "$LOG/c3.log" 2>&1 \
+  && fail "central: wrong password accepted"
+grep -q "Wrong password" "$LOG/c3.log" || fail "central: wrong password not reported"
+# the launcher: account, pick the server, character name, then the "game" joins with the ticket
+"$SIM" launcher "127.0.0.1:27488" Jason --central 127.0.0.1:27490 --character "Jason Duval" > "$LOG/launcher.log" 2>&1 \
+  || fail "central: launcher flow"
+grep -q 'character "Jason Duval"' "$LOG/launcher.log" || fail "central: launcher did not hand over the character"
+grep -q "\[game\] joined" "$LOG/launcher.log" || fail "central: game could not join with the handed-over ticket"
+grep -q "name=Jason Duval" "$LOG/cmod.log" || fail "central: character name not on the server"
+# website API: log in with the browser's key, list a server, see it in the public list
+KEY=$(python3 -c "import hashlib;print(hashlib.pbkdf2_hmac('sha256',b'lucia-pw-1',b'NextGenM central'+b'lucia',20000).hex())")
+TOKEN=$(curl -sf -X POST http://127.0.0.1:27489/api/login -H 'Content-Type: application/json' \
+  -d "{\"name\":\"Lucia\",\"key\":\"$KEY\"}" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])") || fail "central: web login"
+curl -sf -X POST http://127.0.0.1:27489/api/servers -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"CI Central","host":"127.0.0.1","port":27488,"mode":"modded"}' > /dev/null || fail "central: add server"
+curl -sf http://127.0.0.1:27489/api/servers | grep -q '"port":27488' || fail "central: public server list"
+
+for f in query.log a.log b.log menu.log wrongpw.log standard.log mquery.log ma.log mb.log mc.log admin.log victim.log victim2.log modded.log s1.log s2.log s3.log secure.log central.log c1.log c2.log c3.log launcher.log cmod.log; do
   echo "==== $f"; grep -v '^\[update' "$LOG/$f" || true
 done
 [ $rc -eq 0 ] && echo "Interop test passed"

@@ -21,8 +21,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Rust – tests
         run: cargo test --all
-      - name: Build server
-        run: cargo build --release -p ngm-server
+      - name: Build server and central server
+        run: cargo build --release -p ngm-server -p ngm-central
 
       - name: Build C client
         run: |
@@ -32,7 +32,7 @@ jobs:
         run: ctest --test-dir client/build --output-on-failure
 
       - name: Interop – Rust server + C clients (PS5 + PC)
-        run: scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim
+        run: scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim target/release/ngm-central
 
       - name: PS5 sources – syntax check (host compiler)
         run: gcc -std=c99 -D_DEFAULT_SOURCE -Wall -Werror -fsyntax-only -Iclient/core/include client/platforms/ps5/*.c

@@ -11,6 +11,9 @@
  *                 [--cache DIR] [--expect-files N]   download resource files of a modded server
  *                 [--chat TEXT]... [--event NAME [ARG]]   talk to server scripts
  *   ngm-sim menu  <address> <name>      scripted walk through the "Online Mode" menu
+ *   ngm-sim launcher <address> <name> --central ADDR [--character "First Last"]
+ *                 the launcher app's flow: account, server, prepare, then a
+ *                 second client joins with the handed-over ticket (as the game would)
  */
 #include "ngm_menu.h"
 #include "ngm_value.h"
@@ -57,28 +60,92 @@ static int g_files_ready = 0;
 static const char *g_account = NULL, *g_password = NULL; /* --account / --password */
 static const char *g_known = ""; /* --known FILE: pinned server keys */
 static uint32_t g_weapon = 0;   /* --weapon HEX: hold it and aim now and then */
+static const char *g_central = NULL;   /* --central ADDR: log in there (NextGenM account) */
+static const char *g_character = NULL; /* --character "First Last": on modded servers */
+
+/* The account name the sim uses: --account, else the player name made valid. */
+static void sim_account(const char *player, char acc[33], char pw[64]) {
+    size_t i, n = 0;
+    const char *src = g_account ? g_account : player;
+    for (i = 0; src[i] && n < 24; i++) {
+        char ch = src[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') acc[n++] = ch;
+    }
+    while (n < 3) acc[n++] = '_';
+    acc[n] = 0;
+    snprintf(pw, 64, "%s", g_password ? g_password : "");
+    if (!pw[0]) snprintf(pw, 64, "sim-%s-pw", acc);
+}
+
+/* Character name: --character "First Last" when the server asks. */
+static void sim_character(ngm_client *c) {
+    static int sent;
+    char first[64];
+    const char *sp;
+    if (ngm_client_character_state(c) != NGM_AUTH_NEEDED) {
+        if (ngm_client_character_state(c) == NGM_AUTH_OK && sent != 2) {
+            printf("[character] %s\n", ngm_client_character_message(c));
+            sent = 2;
+        }
+        return;
+    }
+    if (sent == 1 || !g_character || !(sp = strchr(g_character, ' '))) {
+        if (sent != 3) printf("[character] asked: %s\n", ngm_client_character_message(c));
+        sent = 3;
+        return;
+    }
+    snprintf(first, sizeof(first), "%.*s", (int)(sp - g_character), g_character);
+    printf("[character] choose %s: %s\n", g_character, ngm_strerror(ngm_client_send_character(c, first, sp + 1)));
+    sent = 1;
+}
+
+/* --central: log in (or create the account) at the central server, give the ticket to the client. */
+static int sim_central_login(ngm_client *c, const char *player) {
+    ngm_client_config cfg;
+    ngm_central *z;
+    char acc[33], pw[64];
+    const uint8_t *t;
+    uint8_t secret[32];
+    size_t len;
+    int create, ok = 0;
+    ngm_client_config_of(c, &cfg);
+    z = ngm_central_create(&cfg);
+    sim_account(player, acc, pw);
+    for (create = 0; z && create < 2 && !ok; create++) {
+        uint64_t end = now_ms() + 8000;
+        if (ngm_central_login(z, acc, pw, create, now_ms()) != NGM_OK) break;
+        while (ngm_central_status(z) < 0 && now_ms() < end) {
+            ngm_central_update(z, now_ms());
+            sleep_ms(10);
+        }
+        printf("[central] %s %s: %s\n", create ? "create" : "log in as", acc, ngm_central_message(z));
+        ok = ngm_central_status(z) == NGM_AUTH_STATUS_OK;
+        if (!ok && ngm_central_status(z) != NGM_AUTH_STATUS_UNKNOWN_ACCOUNT) break;
+    }
+    if (ok) {
+        len = ngm_central_ticket(z, &t, secret);
+        ngm_client_set_ticket(c, t, len, secret);
+        printf("[central] ticket for %s (id %u), %u bytes\n", ngm_central_account(z), (unsigned)ngm_central_account_id(z), (unsigned)len);
+    }
+    ngm_central_destroy(z);
+    return ok;
+}
 
 /* Accounts: log in, or create the account when the server does not know it.
    Without --account: the player name (made valid), password "sim-<name>-pw". */
 static void sim_auth(ngm_client *c, const char *player) {
     static int step; /* 0 = nothing sent, 1 = login sent, 2 = register sent */
     static char acc[33], pw[64];
-    size_t i, n = 0;
     if (ngm_client_auth_state(c) != NGM_AUTH_NEEDED) {
         if (ngm_client_auth_state(c) == NGM_AUTH_NONE) step = 0;
         return;
     }
-    if (!acc[0]) {
-        const char *src = g_account ? g_account : player;
-        for (i = 0; src[i] && n < 24; i++) {
-            char ch = src[i];
-            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') acc[n++] = ch;
-        }
-        while (n < 3) acc[n++] = '_';
-        acc[n] = 0;
-        snprintf(pw, sizeof(pw), "%s", g_password ? g_password : "");
-        if (!pw[0]) snprintf(pw, sizeof(pw), "sim-%s-pw", acc);
+    if (ngm_client_auth_central(c)) { /* the ticket goes out by itself; without one we cannot log in */
+        if (step != 3) printf("[account] the server wants a NextGenM account: %s\n", ngm_client_auth_message(c));
+        step = 3;
+        return;
     }
+    if (!acc[0]) sim_account(player, acc, pw);
     if (step == 0) {
         step = 1;
         printf("[account] log in as %s: %s\n", acc, ngm_strerror(ngm_client_login(c, acc, pw, 0, 0)));
@@ -234,6 +301,7 @@ static ngm_client *make_client(sim *g, const char *name, uint8_t platform) {
     cfg.platform = platform;
     snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", g_cache);
     snprintf(cfg.known_servers_file, sizeof(cfg.known_servers_file), "%s", g_known);
+    snprintf(cfg.central_address, sizeof(cfg.central_address), "%s", g_central ? g_central : "off");
     cfg.game_version = 1;
     snprintf(cfg.name, sizeof(cfg.name), "%s", name);
     for (p = name; *p; p++) h = h * 31 + (unsigned char)*p;
@@ -310,6 +378,10 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
         fprintf(stderr, "Invalid name: %s\n", name);
         return 2;
     }
+    if (g_central && !sim_central_login(c, name)) {
+        ngm_client_destroy(c);
+        return 1;
+    }
     if (ngm_client_connect(c, host, port, now_ms()) != NGM_OK) {
         fprintf(stderr, "Error: %s\n", ngm_client_last_error(c));
         ngm_client_destroy(c);
@@ -323,6 +395,7 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
             ngm_client_update(c, now_ms());
             if (ngm_client_state(c) == NGM_CONN_DISCONNECTED) break;
             sim_auth(c, name);
+            sim_character(c);
             if (ngm_client_state(c) == NGM_CONN_CONNECTED && !connected_at &&
                 (ngm_client_auth_state(c) == NGM_AUTH_OK || ngm_client_auth_state(c) == NGM_AUTH_NONE))
                 connected_at = now_ms();
@@ -480,6 +553,90 @@ static int cmd_menu(const char *address, const char *name) {
     return ok ? 0 : 1;
 }
 
+/* The launcher app's flow (ngm_menu in launcher mode), then the "game" joins
+   with what the launcher handed over. */
+static int cmd_launcher(const char *address, const char *name) {
+    sim g;
+    const char *path = "ngm-sim-launcher-servers.txt";
+    ngm_client *c, *game;
+    ngm_menu *m;
+    ngm_join_request jr;
+    char acc[33], pw[64], first[64];
+    const char *sp;
+    uint64_t end;
+    int ok = 0;
+    memset(&g, 0, sizeof(g));
+    remove(path);
+    c = make_client(&g, name, NGM_PLATFORM_PS5);
+    if (!c) return 2;
+    m = ngm_menu_create(c, path);
+    if (!m) return 2;
+    ngm_menu_set_launcher(m, 1);
+    sim_account(name, acc, pw);
+
+    ngm_menu_open(m, now_ms());
+    print_view(m, "Launcher started");
+    ngm_menu_input(m, NGM_IN_DOWN, now_ms()); /* "Create account" */
+    ngm_menu_input(m, NGM_IN_ACCEPT, now_ms());
+    ngm_menu_text(m, acc, now_ms());
+    ngm_menu_text(m, pw, now_ms());
+    ngm_menu_text(m, pw, now_ms());
+    print_view(m, "Account entered");
+    for (end = now_ms() + 8000; now_ms() < end && ngm_menu_screen_get(m) == NGM_SCREEN_LOGIN;) pump(m, 50);
+    pump(m, 1500); /* official list */
+    print_view(m, "Logged in");
+    if (ngm_menu_screen_get(m) != NGM_SCREEN_SERVERS) goto done;
+    ngm_menu_input(m, NGM_IN_ACCEPT, now_ms()); /* "+ Add server" */
+    ngm_menu_text(m, address, now_ms());
+    pump(m, 800);
+    print_view(m, "Server added");
+    ngm_menu_input(m, NGM_IN_ACCEPT, now_ms());
+    for (end = now_ms() + 15000; now_ms() < end;) {
+        ngm_menu_screen s;
+        pump(m, 50);
+        s = ngm_menu_screen_get(m);
+        if (s == NGM_SCREEN_CHARACTER) {
+            ngm_menu_view v;
+            ngm_menu_view_get(m, &v);
+            if (v.wants_text || !g_character || !(sp = strchr(g_character, ' '))) continue;
+            print_view(m, "The server asks for a character");
+            snprintf(first, sizeof(first), "%.*s", (int)(sp - g_character), g_character);
+            ngm_menu_input(m, NGM_IN_ACCEPT, now_ms());
+            ngm_menu_text(m, first, now_ms());
+            ngm_menu_text(m, sp + 1, now_ms());
+            pump(m, 300);
+            print_view(m, "Name sent");
+        } else if (s != NGM_SCREEN_CONNECTING) {
+            break;
+        }
+    }
+    print_view(m, "Prepared");
+    if (ngm_menu_join_request(m, &jr) != NGM_OK) goto done;
+    printf("[launcher] join %s:%u (%s) as %s, character \"%s\", ticket %u bytes\n", jr.host, (unsigned)jr.port, jr.server_name,
+           jr.account, jr.character, (unsigned)jr.ticket_len);
+
+    /* the game process: a new client with only the request */
+    game = make_client(&g, name, NGM_PLATFORM_PS5);
+    if (!game) goto done;
+    ngm_client_set_ticket(game, jr.ticket, jr.ticket_len, jr.holder_secret);
+    if (ngm_client_connect(game, jr.host, jr.port, now_ms()) == NGM_OK) {
+        for (end = now_ms() + 6000; now_ms() < end && ngm_client_auth_state(game) != NGM_AUTH_OK;) {
+            ngm_client_update(game, now_ms());
+            sleep_ms(10);
+        }
+        pump(m, 0);
+        ok = ngm_client_auth_state(game) == NGM_AUTH_OK && ngm_client_character_state(game) != NGM_AUTH_NEEDED;
+        printf("[game] %s: account %s (id %u)\n", ok ? "joined" : "failed", ngm_client_account_name(game),
+               (unsigned)ngm_client_account_id(game));
+    }
+    ngm_client_destroy(game);
+done:
+    ngm_menu_destroy(m);
+    ngm_client_destroy(c);
+    remove(path);
+    return ok ? 0 : 1;
+}
+
 static void usage(void) {
     fprintf(stderr,
             "NextGenM desktop simulator\n"
@@ -493,7 +650,9 @@ static void usage(void) {
             "                [--known FILE]   remember server keys there, warn if one changes\n"
             "                [--weapon HEX]   hold this weapon, aim every other 2 s\n"
             "  ngm-sim trust <address> --known FILE   accept a server's new key\n"
-            "  ngm-sim menu  <address> <name>\n");
+            "                [--central ADDR] [--character \"First Last\"]   NextGenM account, character name\n"
+            "  ngm-sim menu  <address> <name>\n"
+            "  ngm-sim launcher <address> <name> --central ADDR [--character \"First Last\"] [--account NAME] [--password PW]\n");
 }
 
 int main(int argc, char **argv) {
@@ -531,6 +690,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--known") && i + 1 < argc) g_known = argv[++i];
             else if (!strcmp(argv[i], "--weapon") && i + 1 < argc) g_weapon = (uint32_t)strtoul(argv[++i], NULL, 16);
             else if (!strcmp(argv[i], "--password") && i + 1 < argc) g_password = argv[++i];
+            else if (!strcmp(argv[i], "--central") && i + 1 < argc) g_central = argv[++i];
+            else if (!strcmp(argv[i], "--character") && i + 1 < argc) g_character = argv[++i];
             else if (!strcmp(argv[i], "--expect-files") && i + 1 < argc) expect_files = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--chat") && i + 1 < argc && g_chat_count < 8) g_chat[g_chat_count++] = argv[++i];
             else if (!strcmp(argv[i], "--event") && i + 1 < argc) {
@@ -564,6 +725,15 @@ int main(int argc, char **argv) {
         printf(rc ? "Could not update %s\n" : "The next join stores the new key (%s)\n", argv[4]);
     } else if (!strcmp(argv[1], "menu") && argc >= 4) {
         rc = cmd_menu(argv[2], argv[3]);
+    } else if (!strcmp(argv[1], "launcher") && argc >= 4) {
+        for (i = 4; i < argc; i++) {
+            if (!strcmp(argv[i], "--central") && i + 1 < argc) g_central = argv[++i];
+            else if (!strcmp(argv[i], "--character") && i + 1 < argc) g_character = argv[++i];
+            else if (!strcmp(argv[i], "--account") && i + 1 < argc) g_account = argv[++i];
+            else if (!strcmp(argv[i], "--password") && i + 1 < argc) g_password = argv[++i];
+            else if (!strcmp(argv[i], "--known") && i + 1 < argc) g_known = argv[++i];
+        }
+        rc = g_central ? cmd_launcher(argv[2], argv[3]) : 2;
     } else {
         usage();
         rc = 2;

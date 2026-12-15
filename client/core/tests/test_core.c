@@ -505,6 +505,7 @@ static void test_menu_flow(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.platform = NGM_PLATFORM_PS5;
     snprintf(cfg.name, sizeof(cfg.name), "Tester");
+    snprintf(cfg.central_address, sizeof(cfg.central_address), "off"); /* central: test_central_menu */
     CHECK(ngm_client_create(&cfg, NULL) == NULL);
     c = ngm_client_create(&cfg, &api);
     CHECK(c != NULL);
@@ -742,7 +743,7 @@ static void test_crypto(void) {
         ngm_x25519_base(skey, lt);
         hex(confirm, "f7d860e75eb74af6790b9df92adf4f26");
         hex(want_c2s, "6172fb7d28f29cb952d8aad48d1f01e8c2ce4bd5f262213a5b4469d30612ca96");
-        hex(want_sealed, "4e470560040302010700000000000000d5ff62e4060bff53432b85412d8871606ee9afc19424d068b7");
+        hex(want_sealed, "4e470660040302010700000000000000d5ff62e4060bff53436b124bc868af66f464f8aa54a85a4a99");
         CHECK(ngm_session_keys(cs, share, skey, 0x01020304, confirm, c2s, s2c) == 0);
         CHECK(memcmp(c2s, want_c2s, 32) == 0);
         ngm_session_seal(sealed, c2s, 0, 0x01020304, 7, inner, sizeof(inner));
@@ -763,6 +764,160 @@ static void test_crypto(void) {
     CHECK(ngm_random(s1, 32) == 0 && ngm_random(s2, 32) == 0 && memcmp(s1, s2, 32) != 0);
 }
 
+/* Protocol 6: central accounts, tickets, character names (same bytes as protocol/src/tests.rs). */
+static void test_central_protocol(void) {
+    uint8_t buf[NGM_MAX_PACKET], key[32], holder[32], proof[32], msg[36];
+    ngm_packet *p = (ngm_packet *)malloc(sizeof(ngm_packet));
+    ngm_message mm;
+    int n;
+    {
+        const uint8_t want[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x70, 1, 2, 3, 4, NGM_ACCOUNT_LIST, 2, 1};
+        n = ngm_encode_account_list(buf, sizeof(buf), 0x04030201, 0x0102);
+        CHECK(n == (int)sizeof(want) && memcmp(buf, want, sizeof(want)) == 0);
+    }
+    memset(key, 1, 32);
+    memset(holder, 2, 32);
+    n = ngm_encode_account_login(buf, sizeof(buf), 9, NGM_ACCOUNT_REGISTER, "Benni", key, holder);
+    CHECK(n == 4 + 4 + 1 + 6 + 64 && buf[3] == NGM_PKT_ACCOUNT && buf[8] == NGM_ACCOUNT_REGISTER && buf[9] == 5);
+    CHECK(ngm_encode_account_login(buf, sizeof(buf), 9, NGM_ACCOUNT_LIST, "Benni", key, holder) == NGM_ERR_ARG);
+    {   /* ACCOUNT_REPLY: login with a 3-byte ticket, then a list page */
+        const uint8_t login[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x71, 9, 0, 0, 0, NGM_ACCOUNT_LOGIN, 0, 4, 0, 0, 0,
+                                 2, 'B', 'e', 2, 'h', 'i', 3, 0, 7, 8, 9};
+        const uint8_t list[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x71, 1, 0, 0, 0, NGM_ACCOUNT_LIST, 0, 5, 0, 1,
+                                1, 'A', 3, 'a', '.', 'b', 0x3A, 0x6B, 1};
+        CHECK(p && ngm_decode(login, sizeof(login), p, NULL) == NGM_OK && p->type == NGM_PKT_ACCOUNT_REPLY);
+        CHECK(p->u.account_reply.request_id == 9 && p->u.account_reply.account_id == 4 &&
+              strcmp(p->u.account_reply.account, "Be") == 0 && p->u.account_reply.ticket_len == 3 && p->u.account_reply.ticket[2] == 9);
+        CHECK(ngm_decode(list, sizeof(list), p, NULL) == NGM_OK && p->u.account_reply.total == 5 && p->u.account_reply.count == 1);
+        CHECK(strcmp(p->u.account_reply.entries[0].host, "a.b") == 0 && p->u.account_reply.entries[0].port == 27450 &&
+              p->u.account_reply.entries[0].flags == NGM_SERVER_FLAG_MODDED);
+        CHECK(ngm_decode(list, sizeof(list) - 1, p, NULL) != NGM_OK);
+    }
+    free(p);
+    {   /* messages */
+        const uint8_t ask[] = {NGM_MSG_CHARACTER_ASK, NGM_CHARACTER_TAKEN, 2, 'n', 'o'};
+        CHECK(ngm_decode_message(ask, sizeof(ask), &mm) == NGM_OK && mm.u.character_ask.status == NGM_CHARACTER_TAKEN &&
+              strcmp(mm.u.character_ask.text, "no") == 0);
+        n = ngm_encode_msg_character(buf, sizeof(buf), "Lucia", "Caminos");
+        CHECK(n == 1 + 6 + 8 && buf[0] == NGM_MSG_CHARACTER && buf[1] == 5);
+        memset(proof, 6, 32);
+        n = ngm_encode_msg_auth_ticket(buf, sizeof(buf), key, 3, proof);
+        CHECK(n == 1 + 2 + 3 + 32 && buf[0] == NGM_MSG_AUTH_TICKET && buf[1] == 3 && buf[2] == 0);
+        CHECK(ngm_encode_msg_auth_ticket(buf, sizeof(buf), key, 0, proof) == NGM_ERR_ARG);
+    }
+    {   /* ticket proof = HMAC(shared, nonce || token LE), same vector as protocol/src/ticket.rs */
+        uint8_t shared[32], want[32];
+        memset(shared, 3, 32);
+        memset(msg, 4, 32);
+        msg[32] = 4; msg[33] = 3; msg[34] = 2; msg[35] = 1;
+        ngm_hmac_sha256(shared, 32, msg, 36, proof);
+        hex(want, "4cfd1cdce3733ea8c6c1e5a622d761adacbbbc7bb731f53e589ae727cbbbd52d");
+        CHECK(memcmp(proof, want, 32) == 0);
+    }
+    /* character names: same cases as the Rust test */
+    CHECK(ngm_character_part_is_valid("Lucia") && ngm_character_part_is_valid("Jean-Luc") && ngm_character_part_is_valid("O'Neil"));
+    CHECK(ngm_character_part_is_valid("Mary Ann") && ngm_character_part_is_valid("M\xc3\xbcller") && ngm_character_part_is_valid("Jo"));
+    CHECK(!ngm_character_part_is_valid("") && !ngm_character_part_is_valid("J") && !ngm_character_part_is_valid("Lucia1"));
+    CHECK(!ngm_character_part_is_valid("-Lu") && !ngm_character_part_is_valid("Lu-") && !ngm_character_part_is_valid("Mary  Ann"));
+    CHECK(!ngm_character_part_is_valid("a--b") && !ngm_character_part_is_valid("Abcdefghijklmnopq") && !ngm_character_part_is_valid("Lu_cia"));
+}
+
+/* Official servers, the saved central login and the LOGIN screen (no server needed). */
+static void test_central_menu(void) {
+    const char *path = "ngm_test_central_servers.txt", *login = "ngm_test_central.txt";
+    ngm_game_api api;
+    ngm_client_config cfg;
+    ngm_client *c;
+    ngm_menu *m;
+    ngm_menu_view v;
+    ngm_central *z;
+    ngm_server_list l;
+    ngm_listed_server off[2];
+    ngm_join_request jr;
+    const uint8_t *t = NULL;
+    uint8_t secret[32];
+    FILE *f;
+    remove(path);
+    remove(login);
+
+    /* official entries: shown, never saved, a saved server stays the player's */
+    ngm_serverlist_init(&l);
+    CHECK(ngm_serverlist_add(&l, "mine.example:1") == 0);
+    memset(off, 0, sizeof(off));
+    snprintf(off[0].name, sizeof(off[0].name), "Official One");
+    snprintf(off[0].host, sizeof(off[0].host), "one.example");
+    off[0].port = 27450;
+    off[0].flags = NGM_SERVER_FLAG_MODDED;
+    snprintf(off[1].host, sizeof(off[1].host), "mine.example");
+    off[1].port = 1;
+    ngm_serverlist_set_official(&l, off, 2);
+    CHECK(l.count == 2 && !l.entries[0].official && l.entries[1].official && strcmp(l.entries[1].name, "Official One") == 0);
+    ngm_serverlist_set_official(&l, off, 2); /* again: replaced, not doubled */
+    CHECK(l.count == 2);
+    CHECK(ngm_serverlist_save(&l, path) == NGM_OK);
+    ngm_serverlist_close(&l);
+    ngm_serverlist_init(&l);
+    ngm_serverlist_load(&l, path);
+    CHECK(l.count == 1 && strcmp(l.entries[0].host, "mine.example") == 0);
+    ngm_serverlist_close(&l);
+    remove(path);
+
+    /* a saved login is loaded; logging out deletes it */
+    f = fopen(login, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f, "Benni 7 %064d %064d 0a0b0c\n", 1, 2);
+        fclose(f);
+    }
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.platform = NGM_PLATFORM_PS5;
+    snprintf(cfg.name, sizeof(cfg.name), "Tester");
+    snprintf(cfg.central_address, sizeof(cfg.central_address), "127.0.0.1:1");
+    snprintf(cfg.central_file, sizeof(cfg.central_file), "%s", login);
+    z = ngm_central_create(&cfg);
+    CHECK(z && ngm_central_enabled(z) && ngm_central_logged_in(z) && strcmp(ngm_central_account(z), "Benni") == 0);
+    CHECK(ngm_central_account_id(z) == 7 && ngm_central_ticket(z, &t, secret) == 3 && t[1] == 0x0b && secret[31] == 2);
+    CHECK(ngm_central_login(z, "x", "password", 0, 0) == NGM_ERR_ARG);
+    CHECK(ngm_central_login(z, "Benni", "short", 1, 0) == NGM_ERR_ARG);
+    ngm_central_logout(z);
+    CHECK(!ngm_central_logged_in(z) && (f = fopen(login, "r")) == NULL);
+    if (f) fclose(f);
+    ngm_central_destroy(z);
+    snprintf(cfg.central_address, sizeof(cfg.central_address), "off");
+    z = ngm_central_create(&cfg);
+    CHECK(z && !ngm_central_enabled(z) && ngm_central_refresh(z, 0) != NGM_OK);
+    ngm_central_destroy(z);
+
+    /* menu: no login yet -> LOGIN screen; continue without -> servers with an account line */
+    snprintf(cfg.central_address, sizeof(cfg.central_address), "127.0.0.1:1");
+    memset(&api, 0, sizeof(api));
+    c = ngm_client_create(&cfg, &api);
+    m = ngm_menu_create(c, path);
+    CHECK(m && ngm_menu_central(m) != NULL);
+    ngm_menu_open(m, 1000);
+    ngm_menu_view_get(m, &v);
+    CHECK(ngm_menu_screen_get(m) == NGM_SCREEN_LOGIN && v.count == 3 && strcmp(v.lines[2], "Continue without account") == 0);
+    ngm_menu_input(m, NGM_IN_ACCEPT, 1000); /* Log in: name, password */
+    ngm_menu_view_get(m, &v);
+    CHECK(v.wants_text && !v.text_secret);
+    ngm_menu_text(m, "Benni", 1000);
+    ngm_menu_view_get(m, &v);
+    CHECK(v.wants_text && v.text_secret);
+    ngm_menu_text(m, NULL, 1000); /* cancelled */
+    ngm_menu_input(m, NGM_IN_UP, 1000);
+    ngm_menu_input(m, NGM_IN_ACCEPT, 1000);
+    ngm_menu_view_get(m, &v);
+    CHECK(ngm_menu_screen_get(m) == NGM_SCREEN_SERVERS && v.count == 3 && strstr(v.lines[1], "Log in") != NULL);
+    CHECK(ngm_menu_join_request(m, &jr) == NGM_ERR_STATE);
+    ngm_menu_set_launcher(m, 1);
+    ngm_menu_close(m);
+    ngm_menu_open(m, 2000); /* skipped once: straight to the servers */
+    CHECK(ngm_menu_screen_get(m) == NGM_SCREEN_SERVERS);
+    ngm_menu_destroy(m);
+    ngm_client_destroy(c);
+    remove(path);
+}
+
 int main(void) {
     if (ngm_net_init() != NGM_OK) return 2;
     test_wire_layout();
@@ -776,6 +931,8 @@ int main(void) {
     test_parse_address();
     test_serverlist_persistence();
     test_menu_flow();
+    test_central_protocol();
+    test_central_menu();
     test_loco();
     test_drive();
     ngm_net_shutdown();

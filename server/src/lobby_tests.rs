@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 /// A lobby without accounts (most tests); `lobby_accounts` with.
 fn lobby(mut cfg: Config) -> (Lobby, Instant) {
-    cfg.accounts = false;
+    cfg.accounts = Accounts::Off;
     lobby_accounts(cfg)
 }
 
@@ -1136,7 +1136,7 @@ fn acc_cfg(d: &Path) -> Config {
     let mut cfg = Config::default();
     cfg.base_dir = d.to_path_buf();
     cfg.data_dir = "data".into();
-    assert!(cfg.accounts, "accounts are on by default");
+    cfg.accounts = Accounts::Local;
     cfg
 }
 
@@ -1275,6 +1275,8 @@ fn accounts_limits_bans_and_scripts() {
         &auth(t, 0, ngm_protocol::AUTH_REGISTER, "Gamer", key),
         now,
     );
+    // modded: a character name first
+    l.handle_datagram(addr(1), &character(t, 1, "Gamer", "One"), now);
     l.console("say x", now);
     let (_, t, _, n2) = join_auth(&mut l, addr(2), "b", now);
     let _ = n;
@@ -1293,7 +1295,7 @@ fn accounts_limits_bans_and_scripts() {
     let _ = n2;
 
     // scripts see the account id; identifiers include it
-    let out = l.handle_datagram(addr(1), &chat(t_of(&l, addr(1)), 1, "/whoami"), now);
+    let out = l.handle_datagram(addr(1), &chat(t_of(&l, addr(1)), 2, "/whoami"), now);
     assert_eq!(notices(&out, addr(1)), ["account 1 account:1"]);
 
     // ban by account: refused after logging in
@@ -1329,4 +1331,220 @@ fn accounts_limits_bans_and_scripts() {
 
 fn t_of(l: &Lobby, a: SocketAddr) -> u32 {
     l.players().find(|p| p.addr == a).unwrap().token
+}
+
+fn character(token: u32, seq: u16, first: &str, last: &str) -> Vec<u8> {
+    rel(
+        token,
+        seq,
+        Message::Character {
+            first: first.into(),
+            last: last.into(),
+        },
+    )
+}
+
+fn char_asks(out: &Outgoing, who: SocketAddr) -> Vec<(u8, String)> {
+    msgs(out, who)
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::CharacterAsk { status, text } => Some((status, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A central server key and a ticket for `holder_secret`.
+fn central_ticket(
+    signer: &ngm_protocol::ticket::SigningKey,
+    account_id: u32,
+    name: &str,
+    holder_secret: &[u8; 32],
+    expires: u64,
+) -> Vec<u8> {
+    ngm_protocol::ticket::Ticket {
+        account_id,
+        account: name.into(),
+        issued: admin::unix_now(),
+        expires,
+        holder: ngm_protocol::secure::public_key(holder_secret),
+    }
+    .sign(signer)
+}
+
+fn ticket_msg(
+    token: u32,
+    seq: u16,
+    ticket: Vec<u8>,
+    holder_secret: &[u8; 32],
+    server_key: &[u8; 32],
+    nonce: &[u8; 32],
+) -> Vec<u8> {
+    let shared = ngm_protocol::secure::dh(holder_secret, server_key).unwrap();
+    rel(
+        token,
+        seq,
+        Message::AuthTicket {
+            ticket,
+            proof: ngm_protocol::ticket::proof(&shared, nonce, token),
+        },
+    )
+}
+
+#[test]
+fn central_tickets_and_character_names() {
+    let d = tmp("central");
+    let signer = ngm_protocol::ticket::SigningKey::from_bytes(&[5; 32]);
+    let mut cfg = Config::default();
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.mode = ServerMode::Modded;
+    assert_eq!(cfg.accounts, Accounts::Central, "the default");
+    cfg.central_key = signer
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (mut l, now) = lobby_accounts(cfg);
+    let server_secret = [0x44; 32];
+    l.set_server_secret(server_secret);
+    let server_key = ngm_protocol::secure::public_key(&server_secret);
+    let holder = [0x21; 32];
+    let later = admin::unix_now() + 3600;
+
+    // the challenge asks for a ticket
+    let out = l.handle_datagram(addr(1), &hello("x", 1), now);
+    assert!(msgs(&out, addr(1)).iter().any(|m| matches!(
+        m,
+        Message::AuthChallenge { flags, .. } if *flags == AUTH_FLAG_CENTRAL
+    )));
+    l.handle_datagram(
+        addr(1),
+        &Packet::Bye {
+            session_token: t_of(&l, addr(1)),
+        }
+        .encode()
+        .unwrap(),
+        now,
+    );
+
+    // a ticket recorded for another server (proof with another key) fails,
+    // and so do an expired ticket and a wrong signature
+    let (_, t, _, n) = join_auth(&mut l, addr(2), "x", now);
+    let good = central_ticket(&signer, 77, "Benni", &holder, later);
+    let other_server = ngm_protocol::secure::public_key(&[0x45; 32]);
+    let out = l.handle_datagram(
+        addr(2),
+        &ticket_msg(t, 0, good.clone(), &holder, &other_server, &n),
+        now,
+    );
+    assert_eq!(result_of(&out, addr(2)).0, st::TICKET_INVALID);
+    let expired = central_ticket(&signer, 77, "Benni", &holder, admin::unix_now() - 1);
+    let out = l.handle_datagram(
+        addr(2),
+        &ticket_msg(t, 1, expired, &holder, &server_key, &n),
+        now,
+    );
+    assert_eq!(result_of(&out, addr(2)).0, st::TICKET_INVALID);
+    let forged = central_ticket(
+        &ngm_protocol::ticket::SigningKey::from_bytes(&[6; 32]),
+        77,
+        "Benni",
+        &holder,
+        later,
+    );
+    let out = l.handle_datagram(
+        addr(2),
+        &ticket_msg(t, 2, forged, &holder, &server_key, &n),
+        now,
+    );
+    assert_eq!(result_of(&out, addr(2)).0, st::TICKET_INVALID);
+    // the right one: logged in, this server's id, asked for a character
+    let out = l.handle_datagram(
+        addr(2),
+        &ticket_msg(t, 3, good.clone(), &holder, &server_key, &n),
+        now,
+    );
+    let (status, local_id, _) = result_of(&out, addr(2));
+    assert_eq!(status, st::OK);
+    assert_eq!(char_asks(&out, addr(2))[0].0, character_status::CHOOSE);
+    assert!(
+        !msgs(&out, addr(2))
+            .iter()
+            .any(|m| matches!(m, Message::FilesEnd { .. })),
+        "not in the world yet"
+    );
+    let out = l.handle_datagram(addr(2), &character(t, 4, "J4son", "Duval"), now);
+    assert_eq!(char_asks(&out, addr(2))[0].0, character_status::INVALID);
+    let out = l.handle_datagram(addr(2), &character(t, 5, "Jason", "Duval"), now);
+    assert_eq!(
+        char_asks(&out, addr(2)),
+        [(character_status::OK, "Jason Duval".to_string())]
+    );
+    assert!(msgs(&out, addr(2))
+        .iter()
+        .any(|m| matches!(m, Message::FilesEnd { .. })));
+    assert!(l
+        .players()
+        .any(|p| p.name == "Jason Duval" && p.account_id == local_id && p.authed));
+
+    // another account cannot take the name; the same account keeps it next time
+    let (_, t2, _, n2) = join_auth(&mut l, addr(3), "y", now);
+    let lucia = central_ticket(&signer, 78, "Lucia", &holder, later);
+    l.handle_datagram(
+        addr(3),
+        &ticket_msg(t2, 0, lucia, &holder, &server_key, &n2),
+        now,
+    );
+    let out = l.handle_datagram(addr(3), &character(t2, 1, "jason", "duval"), now);
+    assert_eq!(char_asks(&out, addr(3))[0].0, character_status::TAKEN);
+    l.handle_datagram(
+        addr(2),
+        &Packet::Bye { session_token: t }.encode().unwrap(),
+        now,
+    );
+    let (_, t4, _, n4) = join_auth(&mut l, addr(4), "z", now);
+    let out = l.handle_datagram(
+        addr(4),
+        &ticket_msg(t4, 0, good, &holder, &server_key, &n4),
+        now,
+    );
+    assert_eq!(
+        result_of(&out, addr(4)).1,
+        local_id,
+        "same id on this server"
+    );
+    assert!(char_asks(&out, addr(4)).is_empty());
+    assert!(l
+        .players()
+        .any(|p| p.addr == addr(4) && p.name == "Jason Duval" && p.authed));
+}
+
+#[test]
+fn central_tickets_on_a_standard_server_need_no_character() {
+    let d = tmp("central-std");
+    let signer = ngm_protocol::ticket::SigningKey::from_bytes(&[5; 32]);
+    let mut cfg = Config::default();
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.central_key = signer
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (mut l, now) = lobby_accounts(cfg);
+    l.set_server_secret([0x44; 32]);
+    let server_key = ngm_protocol::secure::public_key(&[0x44; 32]);
+    let (_, t, _, n) = join_auth(&mut l, addr(1), "x", now);
+    let ticket = central_ticket(&signer, 9, "Lucia", &[1; 32], admin::unix_now() + 60);
+    let out = l.handle_datagram(
+        addr(1),
+        &ticket_msg(t, 0, ticket, &[1; 32], &server_key, &n),
+        now,
+    );
+    assert_eq!(result_of(&out, addr(1)).0, st::OK);
+    assert!(char_asks(&out, addr(1)).is_empty());
+    assert!(l.players().any(|p| p.name == "Lucia" && p.authed));
 }

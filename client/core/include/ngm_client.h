@@ -47,6 +47,14 @@ typedef struct ngm_client_config {
        "/data/nextgenm/known_servers.txt". If a server's key changes, joining
        stops with a warning (someone may be in between). Empty = no check. */
     char known_servers_file[200];
+    /* Central account server (protocol 6), "host[:port]". Empty = the
+       official one (NGM_CENTRAL_ADDRESS in ngm_central.h), "off" = none. */
+    char central_address[262];
+    /* Saved central login, e.g. "/data/nextgenm/central.txt": account name,
+       a key derived from the password, the current ticket and its secret.
+       Empty = not saved (log in every time). Several processes (launcher
+       app, payload) may share it. */
+    char central_file[200];
 } ngm_client_config;
 
 typedef struct ngm_remote_info {
@@ -107,6 +115,20 @@ int ngm_client_send_event(ngm_client *c, const char *name, const uint8_t *args, 
    client (docs/PROTOCOL.md). Returns NGM_OK or < 0. */
 int ngm_client_login(ngm_client *c, const char *account, const char *password, int create, int remember);
 ngm_auth_state ngm_client_auth_state(const ngm_client *c);
+/* 1 if the connected server wants the central login (NGM_AUTH_NEEDED then
+   means: log in at the central server, see ngm_central.h). */
+int ngm_client_auth_central(const ngm_client *c);
+/* Central login: the ticket from the central server and the secret it is
+   bound to (ngm_central_ticket, or handed over from another process). Kept
+   for every later join; sent by itself when a server asks for it. NULL/0
+   forgets it. Returns NGM_OK or < 0. */
+int ngm_client_set_ticket(ngm_client *c, const uint8_t *ticket, size_t len, const uint8_t holder_secret[32]);
+/* Character names on modded servers: NGM_AUTH_NEEDED = the server asks the
+   player to choose a first and last name (message says why), then
+   ngm_client_send_character; NGM_AUTH_OK = accepted (message = the name). */
+ngm_auth_state ngm_client_character_state(const ngm_client *c);
+const char *ngm_client_character_message(const ngm_client *c);
+int ngm_client_send_character(ngm_client *c, const char *first, const char *last);
 /* The server's last answer (NGM_AUTH_STATUS_*, -1 = none) and its text. */
 int ngm_client_auth_status(const ngm_client *c);
 const char *ngm_client_auth_message(const ngm_client *c);

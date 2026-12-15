@@ -47,6 +47,10 @@ static int parse_port(const char *s, uint16_t *port) {
 }
 
 int ngm_parse_address(const char *in, char *host, size_t host_cap, uint16_t *port) {
+    return ngm_parse_address_port(in, host, host_cap, port, NGM_DEFAULT_PORT);
+}
+
+int ngm_parse_address_port(const char *in, char *host, size_t host_cap, uint16_t *port, uint16_t default_port) {
     char buf[NGM_MAX_HOST_LEN + 16];
     char *s, *end, *colon;
     size_t n, i;
@@ -59,7 +63,7 @@ int ngm_parse_address(const char *in, char *host, size_t host_cap, uint16_t *por
     memcpy(buf, in, n);
     buf[n] = 0;
     s = buf;
-    *port = NGM_DEFAULT_PORT;
+    *port = default_port;
 
     if (*s == '[') { /* [ipv6]:port */
         end = strchr(s, ']');
@@ -160,11 +164,30 @@ int ngm_serverlist_save(const ngm_server_list *l, const char *path) {
     fprintf(f, "# NextGenM server list: one address per line (host:port)\n");
     for (i = 0; i < l->count; i++) {
         const ngm_server_entry *e = &l->entries[i];
+        if (e->official) continue; /* comes from the central server every time */
         if (strchr(e->host, ':')) fprintf(f, "[%s]:%u\n", e->host, (unsigned)e->port);
         else fprintf(f, "%s:%u\n", e->host, (unsigned)e->port);
     }
     ok = !ferror(f);
     return (fclose(f) == 0 && ok) ? NGM_OK : NGM_ERR_NET;
+}
+
+void ngm_serverlist_set_official(ngm_server_list *l, const ngm_listed_server *list, int count) {
+    char addr[NGM_MAX_STR + 16];
+    int i, idx;
+    if (!l) return;
+    for (i = l->count - 1; i >= 0; i--)
+        if (l->entries[i].official) ngm_serverlist_remove(l, i);
+    for (i = 0; list && i < count; i++) {
+        int before = l->count;
+        if (strchr(list[i].host, ':')) snprintf(addr, sizeof(addr), "[%s]:%u", list[i].host, (unsigned)list[i].port);
+        else snprintf(addr, sizeof(addr), "%s:%u", list[i].host, (unsigned)list[i].port);
+        idx = ngm_serverlist_add(l, addr);
+        if (idx < 0 || l->count == before) continue; /* full, invalid, or saved by the player already */
+        l->entries[idx].official = 1;
+        copy_utf8(l->entries[idx].name, sizeof(l->entries[idx].name), list[i].name);
+        l->entries[idx].flags = list[i].flags;
+    }
 }
 
 static void send_query(ngm_server_list *l, ngm_server_entry *e, uint64_t now_ms) {

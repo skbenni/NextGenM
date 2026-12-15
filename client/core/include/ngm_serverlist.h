@@ -41,6 +41,8 @@ typedef struct ngm_server_entry {
     uint16_t resource_files;    /* files a modded server makes clients download */
     uint32_t download_size;
     int ping_ms;
+    /* 1 = from the official list of the central server (not saved, not removable) */
+    int official;
     /* server logo (loaded after INFO, kept in the cache directory) */
     ngm_logo_state logo_state;
     uint32_t logo_size;
@@ -68,6 +70,8 @@ typedef struct ngm_server_list {
 /* Parses "host", "host:port", "1.2.3.4:27450", "[::1]:27450" or a bare IPv6.
  * Missing port = NGM_DEFAULT_PORT. Returns NGM_OK or NGM_ERR_ARG. */
 int ngm_parse_address(const char *in, char *host, size_t host_cap, uint16_t *port);
+/* The same with another default port. */
+int ngm_parse_address_port(const char *in, char *host, size_t host_cap, uint16_t *port, uint16_t default_port);
 
 void ngm_serverlist_init(ngm_server_list *l);
 /* Adds an address; returns its index (existing index for duplicates) or < 0. */
@@ -76,6 +80,9 @@ int ngm_serverlist_remove(ngm_server_list *l, int index);
 /* One "host:port" per line, '#' starts a comment. Missing file = empty list. */
 int ngm_serverlist_load(ngm_server_list *l, const char *path);
 int ngm_serverlist_save(const ngm_server_list *l, const char *path);
+/* Replaces the official entries (ngm_central_list) with `list`; servers the
+   player saved stay as they are. Official entries are never saved. */
+void ngm_serverlist_set_official(ngm_server_list *l, const ngm_listed_server *list, int count);
 /* Sends QUERY to every server (resolves DNS: blocking). */
 void ngm_serverlist_refresh(ngm_server_list *l, uint64_t now_ms);
 /* Reads INFO answers, retries and marks timeouts. Call often. */

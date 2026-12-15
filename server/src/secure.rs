@@ -79,6 +79,11 @@ impl Transport {
         self.public
     }
 
+    /// The long-term secret (the lobby checks central tickets with it).
+    pub fn secret(&self) -> [u8; KEY_LEN] {
+        self.secret
+    }
+
     /// Checks and decrypts one datagram. Returns the plain packet for the
     /// lobby, or `None` to drop it.
     pub fn incoming(&mut self, from: SocketAddr, data: &[u8]) -> Option<Vec<u8>> {
@@ -219,11 +224,11 @@ impl Transport {
     }
 }
 
-fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 || !s.is_ascii() {
         return None;
     }
@@ -235,7 +240,7 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Writes a file only the owner can read (the server key is a secret).
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -331,12 +336,12 @@ mod tests {
     fn setup() -> (Lobby, Transport, Instant) {
         let now = Instant::now();
         let cfg = Config {
-            accounts: false,
+            accounts: crate::config::Accounts::Off,
             ..Config::default()
         };
         let mut lobby = Lobby::new(cfg, now);
         let t = Transport::new([7; 32]);
-        lobby.set_server_key(t.public_key());
+        lobby.set_server_secret(t.secret());
         (lobby, t, now)
     }
 

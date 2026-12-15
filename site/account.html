@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your NextGenM account</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./">NextGenM</a>
+    <nav aria-label="Main">
+      <a href="./#install">Install</a>
+      <a href="./#servers">Servers</a>
+      <a href="./#releases">Changelog</a>
+      <a href="account.html" aria-current="page">Account</a>
+    </nav>
+  </header>
+
+  <main>
+    <section id="signin" hidden>
+      <div class="card narrow">
+        <div class="switch" role="group" aria-label="Log in or create an account">
+          <button class="btn btn-line" type="button" id="mode-login" aria-pressed="true">Log in</button>
+          <button class="btn btn-line" type="button" id="mode-register" aria-pressed="false">Create account</button>
+        </div>
+        <h1 id="signin-h" style="font-size:2rem">Log in</h1>
+        <p class="dim small" id="signin-p">One NextGenM account works on every server, here and in the PS5 app.</p>
+        <form id="signin-form" novalidate>
+          <label for="name">Account name</label>
+          <input id="name" name="name" autocomplete="username" required minlength="3" maxlength="24" pattern="[A-Za-z0-9_\-]{3,24}">
+          <label for="pw">Password</label>
+          <input id="pw" name="pw" type="password" autocomplete="current-password" required minlength="8">
+          <div id="pw2-box" hidden>
+            <label for="pw2">Password again</label>
+            <input id="pw2" name="pw2" type="password" autocomplete="new-password" minlength="8">
+          </div>
+          <p class="msg" id="signin-msg" role="status"></p>
+          <button class="btn btn-main" type="submit" id="signin-btn">Log in</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="mine" hidden>
+      <h1 id="hello">Your account</h1>
+      <p class="dim" id="since"></p>
+      <div class="cols">
+        <div class="card">
+          <h2 style="font-size:1.5rem">Your servers on the official list</h2>
+          <div id="my-servers"></div>
+          <h3 style="margin-top:1.6rem">Add a server</h3>
+          <form id="add-form" novalidate>
+            <label for="s-name">Name in the list</label>
+            <input id="s-name" required maxlength="64" placeholder="Leonida Roleplay">
+            <div class="row">
+              <div><label for="s-host">Address (IP or domain)</label><input id="s-host" required placeholder="play.example.org" autocomplete="off"></div>
+              <div style="flex:0 0 7rem"><label for="s-port">Port</label><input id="s-port" type="number" min="1" max="65535" value="27450" required></div>
+            </div>
+            <label for="s-mode">Type</label>
+            <select id="s-mode"><option value="standard">Standard: everyone in one world</option><option value="modded">Modded: scripts and downloads</option></select>
+            <p class="msg" id="add-msg" role="status"></p>
+            <button class="btn btn-main" type="submit">Add server</button>
+          </form>
+        </div>
+        <div class="card">
+          <h2 style="font-size:1.5rem">Change password</h2>
+          <form id="pw-form" novalidate>
+            <label for="old">Current password</label>
+            <input id="old" type="password" autocomplete="current-password" required>
+            <label for="new">New password</label>
+            <input id="new" type="password" autocomplete="new-password" minlength="8" required>
+            <p class="msg" id="pw-msg" role="status"></p>
+            <button class="btn btn-line" type="submit">Change password</button>
+          </form>
+          <h2 style="font-size:1.5rem;margin-top:2rem">Log out</h2>
+          <p class="dim small">You stay logged in on your console.</p>
+          <button class="btn btn-line" type="button" id="logout">Log out</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="offline" hidden>
+      <div class="card narrow">
+        <h1 style="font-size:2rem">Accounts aren't open yet</h1>
+        <p class="dim">The account server isn't online yet. Check back soon. You can already <a href="./#install">install NextGenM</a> and play on servers by address.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer><p>NextGenM is a fan project and not affiliated with Rockstar Games or Take-Two. Your password is turned into a key in your browser and never sent.</p></footer>
+</div>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem("ngm-token"), register = false, accountName = "";
+
+function say(el, text, ok) { el.textContent = text; el.className = "msg " + (ok ? "ok" : "err"); }
+function view(name) { for (const id of ["signin", "mine", "offline"]) $(id).hidden = id !== name; }
+
+function setMode(r) {
+  register = r;
+  $("mode-login").setAttribute("aria-pressed", String(!r));
+  $("mode-register").setAttribute("aria-pressed", String(r));
+  $("signin-h").textContent = $("signin-btn").textContent = r ? "Create account" : "Log in";
+  $("pw2-box").hidden = !r;
+  $("pw").autocomplete = r ? "new-password" : "current-password";
+  $("signin-msg").textContent = "";
+}
+$("mode-login").onclick = () => setMode(false);
+$("mode-register").onclick = () => setMode(true);
+
+$("signin-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("name").value.trim(), pw = $("pw").value, msg = $("signin-msg");
+  if (!/^[A-Za-z0-9_-]{3,24}$/.test(name)) return say(msg, "Account names: 3–24 letters, digits, _ or -");
+  if (pw.length < 8) return say(msg, "Use at least 8 characters for the password.");
+  if (register && pw !== $("pw2").value) return say(msg, "The two passwords don't match.");
+  $("signin-btn").disabled = true;
+  say(msg, register ? "Creating your account…" : "Logging in…", true);
+  try {
+    const r = await api(register ? "/api/register" : "/api/login", { method: "POST", body: { name, key: await accountKey(name, pw) } });
+    token = r.token;
+    sessionStorage.setItem("ngm-token", token);
+    await load();
+  } catch (err) { say(msg, err.message); }
+  finally { $("signin-btn").disabled = false; }
+};
+
+async function load() {
+  let a;
+  try { a = await api("/api/account", { token }); }
+  catch (e) {
+    if (e.status === 401) { sessionStorage.removeItem("ngm-token"); token = null; view("signin"); return; }
+    throw e;
+  }
+  view("mine");
+  accountName = a.name;
+  $("hello").textContent = "Hi, " + a.name;
+  $("since").textContent = "Account #" + a.id + (a.created ? ", since " + new Date(a.created * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }) : "");
+  const box = $("my-servers");
+  if (!a.servers.length) box.innerHTML = "<p class='dim'>None yet. You can add up to " + esc(a.max_servers) + ".</p>";
+  else {
+    box.innerHTML = "<table><thead><tr><th>Name</th><th>Address</th><th><span class='sr-only'>Remove</span></th></tr></thead><tbody>" +
+      a.servers.map((s) => "<tr><td>" + esc(s.name) + " <span class='tag" + (s.mode === "modded" ? " mod" : "") + "'>" + esc(s.mode) + "</span></td><td class='addr'>" +
+        esc(s.host) + ":" + esc(s.port) + "</td><td><button class='btn btn-line small' type='button' data-id='" + esc(s.id) + "'>Remove</button></td></tr>").join("") +
+      "</tbody></table><p class='dim small'>" + a.servers.length + " of " + esc(a.max_servers) + " servers.</p>";
+    box.querySelectorAll("button[data-id]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Remove this server from the official list?")) return;
+      try { await api("/api/servers/" + encodeURIComponent(b.dataset.id), { method: "DELETE", token }); await load(); }
+      catch (e) { say($("add-msg"), e.message); }
+    }));
+  }
+}
+
+$("add-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const msg = $("add-msg"), port = Number($("s-port").value);
+  const body = { name: $("s-name").value.trim(), host: $("s-host").value.trim(), port, mode: $("s-mode").value };
+  if (!body.name || !body.host) return say(msg, "Enter a name and an address.");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return say(msg, "The port is a number from 1 to 65535.");
+  try { await api("/api/servers", { method: "POST", body, token }); $("add-form").reset(); $("s-port").value = 27450; await load(); say($("add-msg"), "Server added. It's on the official list now.", true); }
+  catch (err) { say(msg, err.message); }
+};
+
+$("pw-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const msg = $("pw-msg"), nw = $("new").value;
+  if (nw.length < 8) return say(msg, "Use at least 8 characters for the new password.");
+  try {
+    await api("/api/password", { method: "POST", token, body: { old_key: await accountKey(accountName, $("old").value), new_key: await accountKey(accountName, nw) } });
+    $("pw-form").reset(); say(msg, "Password changed. Use the new one on your console too.", true);
+  } catch (err) { say(msg, err.message); }
+};
+
+$("logout").onclick = async () => {
+  try { await api("/api/logout", { method: "POST", token }); } catch {}
+  sessionStorage.removeItem("ngm-token"); token = null; setMode(false); view("signin");
+};
+
+if (!NGM.api) view("offline");
+else if (token) load().catch(() => view("signin"));
+else view("signin");
+</script>
+</body>
+</html>

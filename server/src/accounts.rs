@@ -12,6 +12,11 @@
 //! but does not reveal the password. Without an encrypted connection, the
 //! one message that creates an account can be read on the way – use a
 //! password used nowhere else.
+//!
+//! With `accounts = "central"` players log in with their NextGenM account
+//! (a ticket of the central server); the store then only maps the central
+//! account to this server's id ([`AccountStore::link_central`]). Modded
+//! servers also keep each account's character name here.
 
 use hmac::{Hmac, Mac};
 use ngm_protocol::{is_valid_account_name, AUTH_SALT_LEN};
@@ -82,6 +87,16 @@ pub struct Account {
     pub created: u64,
     #[serde(default)]
     pub last_login: u64,
+    /// Id at the central account server (0 = an account of this server).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub central: u32,
+    /// Character name on this server ("First Last", modded servers).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub character: String,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -168,7 +183,52 @@ impl AccountStore {
 
     fn find(&self, name: &str) -> Option<&Account> {
         let n = name.to_lowercase();
-        self.accounts.iter().find(|a| a.name.to_lowercase() == n)
+        self.accounts
+            .iter()
+            .find(|a| a.central == 0 && a.name.to_lowercase() == n)
+    }
+
+    /// This server's account of central account `central` (created on the
+    /// first join; the name follows the central account).
+    pub fn link_central(&mut self, central: u32, name: &str, now: u64) -> &Account {
+        let idx = match self.accounts.iter().position(|a| a.central == central) {
+            Some(i) => i,
+            None => {
+                self.accounts.push(Account {
+                    id: self.next_id,
+                    name: String::new(),
+                    key: String::new(),
+                    created: now,
+                    last_login: now,
+                    central,
+                    character: String::new(),
+                });
+                self.next_id += 1;
+                self.accounts.len() - 1
+            }
+        };
+        let a = &mut self.accounts[idx];
+        a.name = name.to_string();
+        a.last_login = now;
+        self.save();
+        &self.accounts[idx]
+    }
+
+    /// Sets the character name of account `id` ("First Last"). Err(true) if
+    /// another account on this server has it already.
+    pub fn set_character(&mut self, id: u32, full: &str) -> Result<(), bool> {
+        let lower = full.to_lowercase();
+        if self
+            .accounts
+            .iter()
+            .any(|a| a.id != id && a.character.to_lowercase() == lower)
+        {
+            return Err(true);
+        }
+        let a = self.accounts.iter_mut().find(|a| a.id == id).ok_or(false)?;
+        a.character = full.to_string();
+        self.save();
+        Ok(())
     }
 
     pub fn register(
@@ -191,6 +251,8 @@ impl AccountStore {
             key: hex(key),
             created: now,
             last_login: now,
+            central: 0,
+            character: String::new(),
         });
         self.save();
         Ok(self.accounts.last().unwrap())
@@ -354,6 +416,32 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains("broken")));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn central_links_and_characters() {
+        let d = std::env::temp_dir().join(format!("ngm-central-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let mut s = AccountStore::load(d.join("accounts.json"));
+        let key = account_key("pw-local", &s.salt(), "Benni");
+        s.register("Benni", &key, 1).unwrap();
+        let id = s.link_central(500, "Benni", 2).id;
+        assert_eq!(id, 2, "own id, separate from the local account");
+        assert_eq!(s.link_central(500, "Benni2", 3).id, id, "stable");
+        assert_eq!(s.get(id).unwrap().name, "Benni2");
+        // a central account cannot be used for a local login
+        assert_eq!(
+            s.login("Benni2", &[0; 32], 0, &[0; 32], 4).unwrap_err(),
+            AuthError::Unknown
+        );
+        let other = s.link_central(501, "Lucia", 5).id;
+        s.set_character(id, "Jason Duval").unwrap();
+        assert_eq!(s.set_character(other, "jason duval"), Err(true));
+        s.set_character(other, "Lucia Caminos").unwrap();
+        let s = AccountStore::load(d.join("accounts.json"));
+        assert_eq!(s.get(id).unwrap().character, "Jason Duval");
+        assert_eq!(s.get(other).unwrap().central, 501);
         fs::remove_dir_all(d).unwrap();
     }
 }

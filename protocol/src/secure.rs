@@ -61,7 +61,8 @@ pub fn public_key(secret: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
     x25519_dalek::x25519(*secret, x25519_dalek::X25519_BASEPOINT_BYTES)
 }
 
-fn dh(secret: &[u8; KEY_LEN], public: &[u8; KEY_LEN]) -> Option<[u8; 32]> {
+/// X25519(secret, public); `None` for a low-order (all-zero) result.
+pub fn dh(secret: &[u8; KEY_LEN], public: &[u8; KEY_LEN]) -> Option<[u8; 32]> {
     let s = x25519_dalek::x25519(*secret, *public);
     // An all-zero result means a low-order key: refuse it.
     (s != [0; 32]).then_some(s)
@@ -298,7 +299,7 @@ mod tests {
         assert_eq!(hex(&k.confirm), "f7d860e75eb74af6790b9df92adf4f26");
         assert_eq!(
             hex(&sealed),
-            "4e470560040302010700000000000000d5ff62e4060bff53432b85412d8871606ee9afc19424d068b7"
+            "4e470660040302010700000000000000d5ff62e4060bff53436b124bc868af66f464f8aa54a85a4a99"
         );
     }
 

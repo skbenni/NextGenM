@@ -1,7 +1,9 @@
 #include "ngm_crypto.h"
 #include "ngm_client.h"
+#include "ngm_central.h"
 #include "ngm_net.h"
 #include "ngm_script.h"
+#include "ngm_serverlist.h"
 #include "ngm_sha256.h"
 #include "ngm_value.h"
 
@@ -120,6 +122,13 @@ struct ngm_client {
     char auth_message[NGM_MAX_STR + 1];
     uint32_t account_id;
     char account_name[NGM_MAX_STR + 1];
+    /* central login (protocol 6) */
+    int auth_central;                    /* the server asked for the ticket */
+    uint8_t ticket[NGM_MAX_TICKET_LEN], holder_secret[32];
+    uint16_t ticket_len;
+    /* character name (modded servers) */
+    ngm_auth_state character;
+    char character_message[NGM_MAX_STR + 1];
 
     /* encryption (protocol 5) */
     uint8_t my_secret[32], my_share[32]; /* one-time key of this connection */
@@ -164,10 +173,29 @@ static void send_raw(ngm_client *c, const uint8_t *buf, int len) {
     ngm_net_send(c->sock, &c->server, sealed, (size_t)len + NGM_SEALED_OVERHEAD);
 }
 
+/* Replay window: the last 64 counters, each accepted once. Returns 1 if new. */
+static int replay_accept(uint64_t *top, uint64_t *seen, int *any, uint64_t counter) {
+    uint64_t back;
+    if (!*any) {
+        *any = 1;
+        *top = counter;
+        *seen = 1;
+    } else if (counter > *top) {
+        back = counter - *top;
+        *seen = back >= 64 ? 1 : (*seen << back) | 1;
+        *top = counter;
+    } else {
+        back = *top - counter;
+        if (back >= 64 || (*seen >> back) & 1u) return 0;
+        *seen |= (uint64_t)1 << back;
+    }
+    return 1;
+}
+
 /* Opens a SEALED packet from the server into out. Returns the inner length,
    or -1 (not ours, changed on the way, or a replay). */
 static int open_sealed(ngm_client *c, const uint8_t *buf, int n, uint8_t *out) {
-    uint64_t counter = 0, back;
+    uint64_t counter = 0;
     int len;
     if (n < NGM_SEALED_OVERHEAD || buf[3] != NGM_PKT_SEALED) return -1;
     if (buf[4] != (uint8_t)c->token || buf[5] != (uint8_t)(c->token >> 8) || buf[6] != (uint8_t)(c->token >> 16) ||
@@ -175,21 +203,7 @@ static int open_sealed(ngm_client *c, const uint8_t *buf, int n, uint8_t *out) {
         return -1;
     len = ngm_session_open(out, c->key_s2c, 1, buf, (size_t)n, &counter);
     if (len < 0) return -1;
-    /* replay window: the last 64 counters, each accepted once */
-    if (!c->rx_any) {
-        c->rx_any = 1;
-        c->rx_top = counter;
-        c->rx_seen = 1;
-    } else if (counter > c->rx_top) {
-        back = counter - c->rx_top;
-        c->rx_seen = back >= 64 ? 1 : (c->rx_seen << back) | 1;
-        c->rx_top = counter;
-    } else {
-        back = c->rx_top - counter;
-        if (back >= 64 || (c->rx_seen >> back) & 1u) return -1;
-        c->rx_seen |= (uint64_t)1 << back;
-    }
-    return len;
+    return replay_accept(&c->rx_top, &c->rx_seen, &c->rx_any, counter) ? len : -1;
 }
 
 /* Session keys from WELCOME. Returns 0, or -1 if they do not confirm. */
@@ -283,6 +297,8 @@ static void close_session(ngm_client *c, const char *reason) {
     wipe_keys(c);
     c->ping_ms = -1;
     c->auth = NGM_AUTH_NONE;
+    c->auth_central = 0;
+    c->character = NGM_AUTH_NONE;
     memset(c->pending_key, 0, sizeof(c->pending_key));
     if (reason) {
         set_error(c, reason);
@@ -358,6 +374,9 @@ int ngm_client_connect(ngm_client *c, const char *host, uint16_t port, uint64_t 
     c->auth_message[0] = 0;
     c->account_id = 0;
     c->account_name[0] = 0;
+    c->auth_central = 0;
+    c->character = NGM_AUTH_NONE;
+    c->character_message[0] = 0;
     c->state = NGM_CONN_CONNECTING;
     return NGM_OK;
 }
@@ -601,12 +620,70 @@ int ngm_client_login(ngm_client *c, const char *account, const char *password, i
     return send_auth(c, create ? NGM_AUTH_REGISTER : NGM_AUTH_LOGIN, account, key);
 }
 
+/* AUTH_TICKET: the central ticket and proof = HMAC(X25519(holder secret,
+   server key), nonce || token), so it only works for this server and session. */
+static int send_ticket(ngm_client *c) {
+    uint8_t shared[32], msg[36], proof[32], buf[NGM_MAX_MESSAGE_LEN], zero[32] = {0};
+    ngm_x25519(shared, c->holder_secret, c->server_key);
+    if (!memcmp(shared, zero, 32)) return NGM_ERR_ARG;
+    memcpy(msg, c->auth_nonce, 32);
+    msg[32] = (uint8_t)c->token; msg[33] = (uint8_t)(c->token >> 8);
+    msg[34] = (uint8_t)(c->token >> 16); msg[35] = (uint8_t)(c->token >> 24);
+    ngm_hmac_sha256(shared, 32, msg, 36, proof);
+    memset(shared, 0, sizeof(shared));
+    c->pending_remember = c->pending_auto = 0;
+    c->auth = NGM_AUTH_PENDING;
+    return rel_send(c, buf, ngm_encode_msg_auth_ticket(buf, sizeof(buf), c->ticket, c->ticket_len, proof));
+}
+
+int ngm_client_set_ticket(ngm_client *c, const uint8_t *ticket, size_t len, const uint8_t holder_secret[32]) {
+    if (!c || len > NGM_MAX_TICKET_LEN || (len && (!ticket || !holder_secret))) return NGM_ERR_ARG;
+    c->ticket_len = (uint16_t)len;
+    if (len) {
+        memcpy(c->ticket, ticket, len);
+        memcpy(c->holder_secret, holder_secret, 32);
+    } else {
+        memset(c->holder_secret, 0, 32);
+    }
+    if (len && c->state == NGM_CONN_CONNECTED && c->auth_central && c->auth == NGM_AUTH_NEEDED) return send_ticket(c);
+    return NGM_OK;
+}
+
+int ngm_client_auth_central(const ngm_client *c) { return c ? c->auth_central : 0; }
+ngm_auth_state ngm_client_character_state(const ngm_client *c) { return c ? c->character : NGM_AUTH_NONE; }
+const char *ngm_client_character_message(const ngm_client *c) { return c ? c->character_message : ""; }
+
+int ngm_client_send_character(ngm_client *c, const char *first, const char *last) {
+    uint8_t buf[NGM_MAX_MESSAGE_LEN];
+    int rc;
+    if (!c || !ngm_character_part_is_valid(first) || !ngm_character_part_is_valid(last)) return NGM_ERR_ARG;
+    if (c->character != NGM_AUTH_NEEDED) return NGM_ERR_STATE;
+    rc = rel_send(c, buf, ngm_encode_msg_character(buf, sizeof(buf), first, last));
+    if (rc == NGM_OK) c->character = NGM_AUTH_PENDING;
+    return rc;
+}
+
+static void on_character_ask(ngm_client *c, const ngm_message *m) {
+    snprintf(c->character_message, sizeof(c->character_message), "%s", m->u.character_ask.text);
+    c->character = m->u.character_ask.status == NGM_CHARACTER_OK ? NGM_AUTH_OK : NGM_AUTH_NEEDED;
+    if (m->u.character_ask.status != NGM_CHARACTER_OK) notify(c, m->u.character_ask.text);
+}
+
 static void on_auth_challenge(ngm_client *c, const ngm_message *m) {
     char account[64];
     uint8_t key[32];
     memcpy(c->auth_salt, m->u.auth_challenge.salt, NGM_AUTH_SALT_LEN);
     memcpy(c->auth_nonce, m->u.auth_challenge.nonce, 32);
     c->auth = NGM_AUTH_NEEDED;
+    if (m->u.auth_challenge.flags & NGM_AUTH_FLAG_CENTRAL) {
+        c->auth_central = 1;
+        if (c->ticket_len) {
+            send_ticket(c);
+            return;
+        }
+        notify(c, "This server needs your NextGenM account: log in");
+        return;
+    }
     if (remember_find(c, account, sizeof(account), key)) {
         char msg[96];
         c->pending_remember = 1;
@@ -629,6 +706,7 @@ static void on_auth_result(ngm_client *c, const ngm_message *m) {
         if (c->pending_remember) remember_store(c, c->account_name, c->pending_key);
     } else {
         c->auth = NGM_AUTH_NEEDED; /* try again */
+        if (m->u.auth_result.status == NGM_AUTH_STATUS_TICKET_INVALID) c->ticket_len = 0; /* log in again */
         if (c->pending_auto && (m->u.auth_result.status == NGM_AUTH_STATUS_WRONG_PASSWORD ||
                                 m->u.auth_result.status == NGM_AUTH_STATUS_UNKNOWN_ACCOUNT))
             remember_store(c, NULL, NULL); /* the remembered login is no good any more */
@@ -1121,6 +1199,9 @@ static void handle_message(ngm_client *c, const ngm_message *m, uint64_t now_ms)
     case NGM_MSG_AUTH_RESULT:
         on_auth_result(c, m);
         break;
+    case NGM_MSG_CHARACTER_ASK:
+        on_character_ask(c, m);
+        break;
     default:
         break;
     }
@@ -1421,4 +1502,367 @@ int ngm_client_file_path(const ngm_client *c, const char *resource, const char *
         }
     }
     return NGM_ERR_ARG;
+}
+
+/* ------------------------------------------------------------ central account server
+ * See ngm_central.h. One short encrypted session per job batch: HELLO,
+ * WELCOME, then ACCOUNT requests (each repeated until its reply arrives),
+ * BYE. */
+
+#define CENTRAL_RETRY_MS 500
+#define CENTRAL_TRIES 10
+
+struct ngm_central {
+    ngm_client_config cfg;
+    int enabled, official;
+    char host[NGM_MAX_STR + 1];
+    uint16_t port;
+    /* saved login */
+    char account[NGM_MAX_STR + 1];
+    uint32_t account_id, ticket_gen;
+    uint8_t key[32], ticket[NGM_MAX_TICKET_LEN], holder_secret[32];
+    uint16_t ticket_len;
+    int has_key;
+    /* jobs */
+    int want_login, want_list, job_auto;
+    uint8_t job_op, job_key[32], job_holder[32];
+    char job_account[NGM_MAX_STR + 1];
+    uint16_t list_next;
+    ngm_listed_server list[NGM_CENTRAL_MAX_LIST], fresh[NGM_CENTRAL_MAX_LIST];
+    int list_count, fresh_count;
+    uint32_t list_gen;
+    /* connection: 0 = closed, 1 = HELLO sent, 2 = session */
+    int conn, tries;
+    ngm_sock sock;
+    ngm_addr addr;
+    uint8_t my_secret[32], my_share[32], c2s[32], s2c[32];
+    uint32_t nonce, token, req_id;
+    uint64_t send_counter, rx_top, rx_seen, last_send_ms;
+    int rx_any;
+    ngm_central_state state;
+    int status;
+    char message[NGM_MAX_STR + 1];
+};
+
+/* Saved login: "<account> <id> <key hex> <holder secret hex> <ticket hex>". */
+static void central_save(const ngm_central *z) {
+    char tmp[220], hexbuf[2 * NGM_MAX_TICKET_LEN + 1];
+    FILE *f;
+    if (!z->cfg.central_file[0]) return;
+    if (!z->has_key) {
+        remove(z->cfg.central_file);
+        return;
+    }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", z->cfg.central_file);
+    if (!(f = fopen(tmp, "w"))) return;
+    fprintf(f, "%s %u ", z->account, (unsigned)z->account_id);
+    to_hex(z->key, 32, hexbuf);
+    fprintf(f, "%s ", hexbuf);
+    to_hex(z->holder_secret, 32, hexbuf);
+    fprintf(f, "%s ", hexbuf);
+    to_hex(z->ticket, z->ticket_len, hexbuf);
+    fprintf(f, "%s\n", z->ticket_len ? hexbuf : "-");
+    fclose(f);
+    remove(z->cfg.central_file);
+    rename(tmp, z->cfg.central_file);
+}
+
+static void central_load(ngm_central *z) {
+    char line[2 * NGM_MAX_TICKET_LEN + 400], acc[64], key[80], holder[80], ticket[2 * NGM_MAX_TICKET_LEN + 2];
+    unsigned id;
+    size_t n;
+    FILE *f;
+    if (!z->cfg.central_file[0] || !(f = fopen(z->cfg.central_file, "r"))) return;
+    if (fgets(line, sizeof(line), f) && sscanf(line, "%63s %u %79s %79s %513s", acc, &id, key, holder, ticket) == 5 &&
+        ngm_account_name_is_valid(acc) && !from_hex(key, z->key, 32) && !from_hex(holder, z->holder_secret, 32)) {
+        n = strlen(ticket) / 2;
+        z->ticket_len = 0;
+        if (strcmp(ticket, "-") && n <= NGM_MAX_TICKET_LEN && !from_hex(ticket, z->ticket, n)) z->ticket_len = (uint16_t)n;
+        snprintf(z->account, sizeof(z->account), "%s", acc);
+        z->account_id = id;
+        z->has_key = 1;
+        z->ticket_gen++;
+    }
+    fclose(f);
+}
+
+ngm_central *ngm_central_create(const ngm_client_config *cfg) {
+    ngm_central *z;
+    if (!cfg) return NULL;
+    z = (ngm_central *)calloc(1, sizeof(*z));
+    if (!z) return NULL;
+    z->cfg = *cfg;
+    z->sock = NGM_SOCK_INVALID;
+    z->status = -1;
+    z->official = !cfg->central_address[0];
+    z->enabled = strcmp(cfg->central_address, "off") != 0 &&
+                 ngm_parse_address_port(z->official ? NGM_CENTRAL_ADDRESS : cfg->central_address, z->host, sizeof(z->host),
+                                        &z->port, NGM_CENTRAL_PORT) == NGM_OK;
+    central_load(z);
+    return z;
+}
+
+static void central_close(ngm_central *z) {
+    uint8_t buf[16], sealed[64];
+    int n, i;
+    if (z->conn == 2) {
+        n = ngm_encode_bye(buf, sizeof(buf), z->token);
+        for (i = 0; i < 2; i++) {
+            ngm_session_seal(sealed, z->c2s, 0, z->token, z->send_counter++, buf, (size_t)n);
+            ngm_net_send(z->sock, &z->addr, sealed, (size_t)n + NGM_SEALED_OVERHEAD);
+        }
+    }
+    ngm_net_close(z->sock);
+    z->sock = NGM_SOCK_INVALID;
+    z->conn = 0;
+    memset(z->my_secret, 0, 32);
+    memset(z->c2s, 0, 32);
+    memset(z->s2c, 0, 32);
+}
+
+void ngm_central_destroy(ngm_central *z) {
+    if (!z) return;
+    central_close(z);
+    free(z);
+}
+
+int ngm_central_enabled(const ngm_central *z) { return z ? z->enabled : 0; }
+
+static int central_start(ngm_central *z) {
+    if (z->state == NGM_CENTRAL_BUSY) return NGM_OK;
+    if (!z->enabled) return NGM_ERR_STATE;
+    if (ngm_net_resolve(z->host, z->port, &z->addr) != NGM_OK) {
+        z->state = NGM_CENTRAL_FAILED;
+        snprintf(z->message, sizeof(z->message), "NextGenM accounts: server not found");
+        return NGM_ERR_RESOLVE;
+    }
+    if (ngm_net_open(&z->addr, &z->sock) != NGM_OK || ngm_random(z->my_secret, 32) || ngm_random(&z->nonce, 4)) {
+        central_close(z);
+        z->state = NGM_CENTRAL_FAILED;
+        snprintf(z->message, sizeof(z->message), "Network not available");
+        return NGM_ERR_NET;
+    }
+    ngm_x25519_base(z->my_share, z->my_secret);
+    z->conn = 1;
+    z->tries = 0;
+    z->last_send_ms = 0;
+    z->send_counter = z->rx_top = z->rx_seen = 0;
+    z->rx_any = 0;
+    z->state = NGM_CENTRAL_BUSY;
+    return NGM_OK;
+}
+
+static int central_job_login(ngm_central *z, uint8_t op, const char *account, const uint8_t key[32], int is_auto) {
+    if (ngm_random(z->job_holder, 32)) return NGM_ERR_IO;
+    z->job_op = op;
+    snprintf(z->job_account, sizeof(z->job_account), "%s", account);
+    memcpy(z->job_key, key, 32);
+    z->job_auto = is_auto;
+    z->want_login = 1;
+    z->req_id++; /* a new request: a late answer to the one before is ignored */
+    z->tries = 0;
+    z->last_send_ms = 0;
+    return NGM_OK;
+}
+
+int ngm_central_refresh(ngm_central *z, uint64_t now_ms) {
+    (void)now_ms;
+    if (!z || !z->enabled) return NGM_ERR_STATE;
+    if (z->has_key && !z->want_login) central_job_login(z, NGM_ACCOUNT_LOGIN, z->account, z->key, 1);
+    z->want_list = 1;
+    z->list_next = 0;
+    z->fresh_count = 0;
+    z->req_id++;
+    z->tries = 0;
+    z->last_send_ms = 0;
+    return central_start(z);
+}
+
+int ngm_central_login(ngm_central *z, const char *account, const char *password, int create, uint64_t now_ms) {
+    uint8_t salt[NGM_AUTH_SALT_LEN + 32], key[32];
+    size_t n, i;
+    int rc;
+    (void)now_ms;
+    if (!z || !password || !*password || !ngm_account_name_is_valid(account)) return NGM_ERR_ARG;
+    if (create && strlen(password) < 6) return NGM_ERR_ARG;
+    if (!z->enabled) return NGM_ERR_STATE;
+    /* key = PBKDF2(password, NGM_CENTRAL_SALT || lower-case account name), as for game servers */
+    memcpy(salt, NGM_CENTRAL_SALT, NGM_AUTH_SALT_LEN);
+    n = strlen(account);
+    for (i = 0; i < n; i++) salt[NGM_AUTH_SALT_LEN + i] = (uint8_t)((account[i] >= 'A' && account[i] <= 'Z') ? account[i] + 32 : account[i]);
+    ngm_pbkdf2_sha256(password, strlen(password), salt, NGM_AUTH_SALT_LEN + n, NGM_AUTH_ITERATIONS, key);
+    z->status = -1;
+    z->message[0] = 0;
+    rc = central_job_login(z, create ? NGM_ACCOUNT_REGISTER : NGM_ACCOUNT_LOGIN, account, key, 0);
+    memset(key, 0, sizeof(key));
+    return rc == NGM_OK ? central_start(z) : rc;
+}
+
+void ngm_central_logout(ngm_central *z) {
+    if (!z) return;
+    z->has_key = 0;
+    z->ticket_len = 0;
+    z->account[0] = 0;
+    z->account_id = 0;
+    memset(z->key, 0, 32);
+    memset(z->holder_secret, 0, 32);
+    z->ticket_gen++;
+    central_save(z);
+}
+
+static void central_fail(ngm_central *z, const char *msg) {
+    central_close(z);
+    z->want_login = z->want_list = 0;
+    z->state = NGM_CENTRAL_FAILED;
+    snprintf(z->message, sizeof(z->message), "%s", msg);
+    if (z->status < 0) z->status = NGM_AUTH_STATUS_TOO_MANY_TRIES; /* a login waiting for an answer gets one */
+}
+
+static void central_send(ngm_central *z, uint64_t now_ms) {
+    uint8_t buf[NGM_MAX_DATAGRAM], sealed[NGM_MAX_DATAGRAM];
+    int n;
+    if (z->conn == 1) {
+        n = ngm_encode_hello(buf, sizeof(buf), z->cfg.platform, z->cfg.game_version, z->nonce, z->cfg.name, z->my_share);
+        if (n > 0) ngm_net_send(z->sock, &z->addr, buf, (size_t)n);
+    } else {
+        uint8_t holder[32];
+        if (z->want_login) {
+            ngm_x25519_base(holder, z->job_holder);
+            n = ngm_encode_account_login(buf, NGM_MAX_PACKET, z->req_id, z->job_op, z->job_account, z->job_key, holder);
+        } else {
+            n = ngm_encode_account_list(buf, NGM_MAX_PACKET, z->req_id, z->list_next);
+        }
+        if (n <= 0) return;
+        ngm_session_seal(sealed, z->c2s, 0, z->token, z->send_counter++, buf, (size_t)n);
+        ngm_net_send(z->sock, &z->addr, sealed, (size_t)n + NGM_SEALED_OVERHEAD);
+    }
+    z->tries++;
+    z->last_send_ms = now_ms;
+}
+
+static void central_on_reply(ngm_central *z, const ngm_packet *p) {
+    int i;
+    if (p->u.account_reply.request_id != z->req_id) return;
+    z->req_id++;
+    z->tries = 0;
+    z->last_send_ms = 0; /* the next request right away */
+    if (z->want_login && p->u.account_reply.op != NGM_ACCOUNT_LIST) {
+        z->want_login = 0;
+        z->status = p->u.account_reply.status;
+        snprintf(z->message, sizeof(z->message), "%s", p->u.account_reply.message);
+        if (p->u.account_reply.status == NGM_AUTH_STATUS_OK && p->u.account_reply.ticket_len) {
+            snprintf(z->account, sizeof(z->account), "%s", p->u.account_reply.account);
+            z->account_id = p->u.account_reply.account_id;
+            memcpy(z->key, z->job_key, 32);
+            memcpy(z->holder_secret, z->job_holder, 32);
+            memcpy(z->ticket, p->u.account_reply.ticket, p->u.account_reply.ticket_len);
+            z->ticket_len = p->u.account_reply.ticket_len;
+            z->has_key = 1;
+            z->ticket_gen++;
+            central_save(z);
+        } else if (z->job_auto && (z->status == NGM_AUTH_STATUS_WRONG_PASSWORD || z->status == NGM_AUTH_STATUS_UNKNOWN_ACCOUNT)) {
+            ngm_central_logout(z); /* the password was changed: the saved login is no good any more */
+            snprintf(z->message, sizeof(z->message), "Your saved login is no longer valid – log in again");
+        }
+        memset(z->job_key, 0, 32);
+    } else if (z->want_list && p->u.account_reply.op == NGM_ACCOUNT_LIST) {
+        for (i = 0; i < p->u.account_reply.count && z->fresh_count < NGM_CENTRAL_MAX_LIST; i++)
+            z->fresh[z->fresh_count++] = p->u.account_reply.entries[i];
+        z->list_next = (uint16_t)(z->list_next + p->u.account_reply.count);
+        if (!p->u.account_reply.count || z->list_next >= p->u.account_reply.total || z->fresh_count >= NGM_CENTRAL_MAX_LIST) {
+            z->want_list = 0;
+            memcpy(z->list, z->fresh, sizeof(z->list));
+            z->list_count = z->fresh_count;
+            z->list_gen++;
+        }
+    }
+}
+
+void ngm_central_update(ngm_central *z, uint64_t now_ms) {
+    uint8_t buf[NGM_MAX_DATAGRAM + 1], inner[NGM_MAX_PACKET];
+    ngm_addr from;
+    ngm_packet *pkt;
+    int n;
+    if (!z || z->state != NGM_CENTRAL_BUSY) return;
+    pkt = (ngm_packet *)malloc(sizeof(ngm_packet));
+    if (!pkt) return;
+    while (z->conn && (n = ngm_net_recv(z->sock, buf, sizeof(buf), &from)) > 0) {
+        uint64_t counter = 0;
+        if (!ngm_addr_equal(&from, &z->addr) || n > NGM_MAX_DATAGRAM || n < NGM_HEADER_LEN) continue;
+        if (z->conn == 1) {
+            if (ngm_decode(buf, (size_t)n, pkt, NULL) != NGM_OK) {
+                if (buf[2] != NGM_PROTOCOL_VERSION && buf[3] == NGM_PKT_REJECT) {
+                    central_fail(z, "NextGenM accounts: protocol version mismatch – please update");
+                    break;
+                }
+                continue;
+            }
+            if (pkt->type == NGM_PKT_REJECT && pkt->u.reject.client_nonce == z->nonce) {
+                central_fail(z, pkt->u.reject.message);
+                break;
+            }
+            if (pkt->type != NGM_PKT_WELCOME || pkt->u.welcome.client_nonce != z->nonce) continue;
+            if (ngm_session_keys(z->my_secret, pkt->u.welcome.key_share, pkt->u.welcome.server_key, pkt->u.welcome.session_token,
+                                 pkt->u.welcome.confirm, z->c2s, z->s2c) != 0)
+                continue;
+            {
+                uint8_t pin[32];
+                int bad;
+                if (z->official && strlen(NGM_CENTRAL_KEY) == 64 && !from_hex(NGM_CENTRAL_KEY, pin, 32))
+                    bad = memcmp(pin, pkt->u.welcome.server_key, 32) != 0;
+                else
+                    bad = pin_check(&z->cfg, z->host, z->port, pkt->u.welcome.server_key, 0) < 0;
+                if (bad) {
+                    central_fail(z, "WARNING: the key of the NextGenM account server changed. Someone may be in between – not logging in.");
+                    break;
+                }
+            }
+            z->token = pkt->u.welcome.session_token;
+            z->conn = 2;
+            z->tries = 0;
+            z->last_send_ms = 0;
+            continue;
+        }
+        n = buf[3] == NGM_PKT_SEALED && buf[2] == NGM_PROTOCOL_VERSION && n >= NGM_SEALED_OVERHEAD &&
+                    ((uint32_t)buf[4] | (uint32_t)buf[5] << 8 | (uint32_t)buf[6] << 16 | (uint32_t)buf[7] << 24) == z->token
+                ? ngm_session_open(inner, z->s2c, 1, buf, (size_t)n, &counter)
+                : -1;
+        if (n < 0 || !replay_accept(&z->rx_top, &z->rx_seen, &z->rx_any, counter)) continue;
+        if (ngm_decode(inner, (size_t)n, pkt, NULL) == NGM_OK && pkt->type == NGM_PKT_ACCOUNT_REPLY) central_on_reply(z, pkt);
+    }
+    free(pkt);
+    if (z->state != NGM_CENTRAL_BUSY) return;
+    if (z->conn == 2 && !z->want_login && !z->want_list) {
+        central_close(z);
+        z->state = NGM_CENTRAL_IDLE;
+        return;
+    }
+    if (z->last_send_ms == 0 || now_ms - z->last_send_ms >= CENTRAL_RETRY_MS) {
+        if (z->tries >= CENTRAL_TRIES) {
+            central_fail(z, "NextGenM accounts do not answer – try again later");
+            return;
+        }
+        central_send(z, now_ms);
+    }
+}
+
+ngm_central_state ngm_central_state_get(const ngm_central *z) { return z ? z->state : NGM_CENTRAL_IDLE; }
+int ngm_central_status(const ngm_central *z) { return z ? z->status : -1; }
+const char *ngm_central_message(const ngm_central *z) { return z ? z->message : ""; }
+int ngm_central_logged_in(const ngm_central *z) { return z && z->has_key && z->ticket_len; }
+const char *ngm_central_account(const ngm_central *z) { return z ? z->account : ""; }
+uint32_t ngm_central_account_id(const ngm_central *z) { return z ? z->account_id : 0; }
+uint32_t ngm_central_ticket_generation(const ngm_central *z) { return z ? z->ticket_gen : 0; }
+int ngm_central_list_count(const ngm_central *z) { return z ? z->list_count : 0; }
+uint32_t ngm_central_list_generation(const ngm_central *z) { return z ? z->list_gen : 0; }
+
+size_t ngm_central_ticket(const ngm_central *z, const uint8_t **ticket, uint8_t holder_secret[32]) {
+    if (!z || !z->ticket_len) return 0;
+    if (ticket) *ticket = z->ticket;
+    if (holder_secret) memcpy(holder_secret, z->holder_secret, 32);
+    return z->ticket_len;
+}
+
+const ngm_listed_server *ngm_central_list(const ngm_central *z, int i) {
+    return z && i >= 0 && i < z->list_count ? &z->list[i] : NULL;
 }

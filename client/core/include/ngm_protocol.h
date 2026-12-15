@@ -1,4 +1,4 @@
-/* NextGenM network protocol v4 – C implementation. Spec: docs/PROTOCOL.md
+/* NextGenM network protocol v6 – C implementation. Spec: docs/PROTOCOL.md
  * Must stay byte-compatible with protocol/src/lib.rs (tested in CI). */
 #ifndef NGM_PROTOCOL_H
 #define NGM_PROTOCOL_H
@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NGM_PROTOCOL_VERSION 5
+#define NGM_PROTOCOL_VERSION 6
 #define NGM_DEFAULT_PORT 27450
 #define NGM_HEADER_LEN 4
 #define NGM_MAX_PACKET 1200
@@ -59,7 +59,9 @@ enum ngm_packet_type {
     NGM_PKT_CHUNK = 0x43,
     NGM_PKT_REL = 0x50,
     NGM_PKT_ACK = 0x51,
-    NGM_PKT_SEALED = 0x60 /* encrypted packet, see ngm_client.c and docs/PROTOCOL.md */
+    NGM_PKT_SEALED = 0x60, /* encrypted packet, see ngm_client.c and docs/PROTOCOL.md */
+    NGM_PKT_ACCOUNT = 0x70,      /* to the central account server (inside SEALED) */
+    NGM_PKT_ACCOUNT_REPLY = 0x71
 };
 
 /* Reliable message kinds (inside NGM_PKT_REL). */
@@ -74,8 +76,30 @@ enum ngm_msg_kind {
     NGM_MSG_NOTICE = 0x08,
     NGM_MSG_AUTH_CHALLENGE = 0x09,
     NGM_MSG_AUTH = 0x0A,
-    NGM_MSG_AUTH_RESULT = 0x0B
+    NGM_MSG_AUTH_RESULT = 0x0B,
+    NGM_MSG_AUTH_TICKET = 0x0C,   /* C->S: central ticket + proof */
+    NGM_MSG_CHARACTER_ASK = 0x0D, /* S->C: choose a character name (modded servers) / accepted */
+    NGM_MSG_CHARACTER = 0x0E      /* C->S: first and last name */
 };
+
+/* AUTH_CHALLENGE flags */
+#define NGM_AUTH_FLAG_LOCAL 0x01   /* log in with an account of this server (AUTH) */
+#define NGM_AUTH_FLAG_CENTRAL 0x02 /* log in with the central ticket (AUTH_TICKET) */
+#define NGM_MAX_TICKET_LEN 256
+/* CHARACTER_ASK status */
+enum ngm_character_status {
+    NGM_CHARACTER_OK = 0,
+    NGM_CHARACTER_CHOOSE = 1,
+    NGM_CHARACTER_INVALID = 2,
+    NGM_CHARACTER_TAKEN = 3
+};
+/* Central account server (ACCOUNT ops). */
+#define NGM_ACCOUNT_LOGIN 0
+#define NGM_ACCOUNT_REGISTER 1
+#define NGM_ACCOUNT_LIST 2
+#define NGM_MAX_LIST_ENTRIES 3
+#define NGM_CENTRAL_PORT 27460
+#define NGM_CENTRAL_SALT "NextGenM central" /* 16 bytes, see NGM_AUTH_SALT_LEN */
 
 /* Accounts (see docs/PROTOCOL.md). */
 #define NGM_AUTH_ITERATIONS 20000
@@ -90,7 +114,8 @@ enum ngm_auth_status {
     NGM_AUTH_STATUS_INVALID_NAME = 4,
     NGM_AUTH_STATUS_TOO_MANY_TRIES = 5,
     NGM_AUTH_STATUS_BANNED = 6,
-    NGM_AUTH_STATUS_NOT_WHITELISTED = 7
+    NGM_AUTH_STATUS_NOT_WHITELISTED = 7,
+    NGM_AUTH_STATUS_TICKET_INVALID = 8 /* central ticket invalid or expired: log in again */
 };
 
 enum ngm_reject_reason {
@@ -201,8 +226,17 @@ typedef struct ngm_message {
         struct { char text[NGM_MAX_STR + 1]; } notice;
         struct { uint8_t flags; uint8_t salt[NGM_AUTH_SALT_LEN]; uint8_t nonce[32]; } auth_challenge;
         struct { uint8_t status; uint32_t account_id; char account[NGM_MAX_STR + 1]; char message[NGM_MAX_STR + 1]; } auth_result;
+        struct { uint8_t status; char text[NGM_MAX_STR + 1]; } character_ask;
     } u;
 } ngm_message;
+
+/* An entry of the official server list (ACCOUNT_REPLY, op LIST). */
+typedef struct ngm_listed_server {
+    char name[65];
+    char host[NGM_MAX_STR + 1];
+    uint16_t port;
+    uint8_t flags; /* NGM_SERVER_FLAG_* */
+} ngm_listed_server;
 
 /* Decoded server-to-client packet. */
 typedef struct ngm_packet {
@@ -229,6 +263,14 @@ typedef struct ngm_packet {
            ngm_decode_message once it is due (in order). */
         struct { uint32_t session_token; uint16_t seq; uint16_t msg_len; uint8_t msg[NGM_MAX_MESSAGE_LEN]; } rel;
         struct { uint32_t session_token; uint16_t next; uint32_t mask; } ack;
+        struct {
+            uint32_t request_id; uint8_t op, status;
+            /* LOGIN / REGISTER */
+            uint32_t account_id; char account[NGM_MAX_STR + 1]; char message[NGM_MAX_STR + 1];
+            uint16_t ticket_len; uint8_t ticket[NGM_MAX_TICKET_LEN];
+            /* LIST */
+            uint16_t total; uint8_t count; ngm_listed_server entries[NGM_MAX_LIST_ENTRIES];
+        } account_reply;
     } u;
 } ngm_packet;
 
@@ -253,6 +295,13 @@ int ngm_encode_msg_chat(uint8_t *buf, size_t cap, const char *text);
 int ngm_encode_msg_event(uint8_t *buf, size_t cap, const char *name, const uint8_t *args, size_t args_len);
 int ngm_encode_msg_files_ready(uint8_t *buf, size_t cap, uint16_t ok, uint16_t failed);
 int ngm_encode_msg_auth(uint8_t *buf, size_t cap, uint8_t mode, const char *account, const uint8_t proof[32]);
+int ngm_encode_msg_auth_ticket(uint8_t *buf, size_t cap, const uint8_t *ticket, size_t ticket_len, const uint8_t proof[32]);
+int ngm_encode_msg_character(uint8_t *buf, size_t cap, const char *first, const char *last);
+/* To the central account server: op NGM_ACCOUNT_LOGIN/REGISTER (key = PBKDF2
+   with NGM_CENTRAL_SALT, holder = X25519 public key the ticket is bound to). */
+int ngm_encode_account_login(uint8_t *buf, size_t cap, uint32_t request_id, uint8_t op, const char *account,
+                             const uint8_t key[32], const uint8_t holder[32]);
+int ngm_encode_account_list(uint8_t *buf, size_t cap, uint32_t request_id, uint16_t start);
 
 /* Decodes a server-to-client packet. On NGM_ERR_VERSION, *peer_version
  * (if non-NULL) receives the version from the header. */
@@ -266,6 +315,10 @@ int ngm_name_is_valid(const char *name);
 int ngm_chat_is_valid(const char *text);
 /* Account names: 3–24 characters, letters, digits, _ and -. */
 int ngm_account_name_is_valid(const char *name);
+/* First or last name of a character: 2–16 characters, letters, single
+   spaces, - and '; starts and ends with a letter. Non-ASCII (UTF-8) letters
+   are allowed; the server makes the final check. */
+int ngm_character_part_is_valid(const char *part);
 int ngm_state_is_valid(const ngm_player_state *s);
 const char *ngm_platform_name(uint8_t platform);
 const char *ngm_strerror(int err);

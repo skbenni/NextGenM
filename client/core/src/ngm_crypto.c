@@ -1,4 +1,5 @@
 #include "ngm_crypto.h"
+#include "ngm_protocol.h"
 #include "ngm_sha256.h"
 
 #include <stdio.h>
@@ -365,7 +366,7 @@ int ngm_session_keys(const uint8_t my_secret[32], const uint8_t share[32], const
 void ngm_session_seal(uint8_t *out, const uint8_t key[32], uint32_t dir, uint32_t token, uint64_t counter,
                       const uint8_t *packet, size_t len) {
     uint8_t nonce[12];
-    out[0] = 'N'; out[1] = 'G'; out[2] = 5; out[3] = 0x60;
+    out[0] = 'N'; out[1] = 'G'; out[2] = NGM_PROTOCOL_VERSION; out[3] = NGM_PKT_SEALED;
     put_u32le(out + 4, token);
     put_u32le(out + 8, (uint32_t)counter);
     put_u32le(out + 12, (uint32_t)(counter >> 32));
@@ -377,7 +378,7 @@ int ngm_session_open(uint8_t *out, const uint8_t key[32], uint32_t dir, const ui
     uint8_t nonce[12];
     uint64_t ctr = 0;
     int i;
-    if (n < 32 || buf[0] != 'N' || buf[1] != 'G' || buf[2] != 5 || buf[3] != 0x60) return -1;
+    if (n < 32 || buf[0] != 'N' || buf[1] != 'G' || buf[2] != NGM_PROTOCOL_VERSION || buf[3] != NGM_PKT_SEALED) return -1;
     for (i = 15; i >= 8; i--) ctr = (ctr << 8) | buf[i];
     session_nonce(nonce, dir, ctr);
     if (ngm_aead_open(out, key, nonce, buf, 16, buf + 16, n - 16) != 0) return -1;

@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NextGenM – GTA VI multiplayer for PS5</title>
+<meta name="description" content="NextGenM is a free, open-source multiplayer mod for GTA VI on PS5. Download the launcher, join a server or host your own.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./">NextGenM</a>
+    <nav aria-label="Main">
+      <a href="#install">Install</a>
+      <a href="#servers">Servers</a>
+      <a href="#releases">Changelog</a>
+      <a href="account.html">Account</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <h1>GTA VI online on your PS5, on servers anyone can host.</h1>
+        <p class="dim">NextGenM is a free, open-source multiplayer mod. Open the NextGenM app, log in once and pick a server. GTA VI starts already on it. Started normally, the game stays single player.</p>
+        <div class="actions">
+          <a class="btn btn-main" id="dl-main" href="https://github.com/skbenni/NextGenM/releases/latest">Download the PS5 app</a>
+          <a class="btn btn-line" id="dl-src" href="https://github.com/skbenni/NextGenM/archive/refs/heads/main.zip">Source code (.zip)</a>
+        </div>
+        <p class="small dim" id="dl-note" style="margin-top:1rem">Latest release: loading…</p>
+      </div>
+
+      <div class="panel" id="servers" aria-label="Official servers">
+        <div class="blade">
+          <div class="logo">NextGenM</div>
+          <div class="sub">OFFICIAL SERVERS</div>
+          <ul class="rows" role="listbox" aria-label="Servers" id="srv-rows"></ul>
+        </div>
+        <div class="detail" id="srv-detail" aria-live="polite"><p class="dim">Loading the server list…</p></div>
+      </div>
+    </div>
+
+    <section id="install">
+      <h2>Install</h2>
+      <div class="cols">
+        <div>
+          <h3>Play on PS5</h3>
+          <ol class="steps">
+            <li>You need a jailbroken PS5 with <strong>kstuff</strong>, an <strong>ELF loader</strong> on port 9021 and <strong>ShadowMountPlus</strong>, and GTA VI (PPSA38500, version 01.002.001).</li>
+            <li>Download <code>nextgenm-launcher-PPSA99450.zip</code> from the <a href="#releases">latest release</a> and unzip it.</li>
+            <li>Copy the folder <code>PPSA99450</code> to <code>/data/homebrew/</code> on the console, for example over FTP. ShadowMountPlus adds the NextGenM tile to the home screen.</li>
+            <li>Open <strong>NextGenM</strong>. Log in, or create an account here or in the app. The same login works on every server.</li>
+            <li>Pick a server. The app shows “Preparing assets and scripts”, then GTA VI opens already on the server.</li>
+          </ol>
+        </div>
+        <div>
+          <h3>Host a server</h3>
+          <ol class="steps">
+            <li>On a Linux machine with a public IP, run one of these. Standard puts everyone in one world. Modded adds scripts and downloads.
+<pre><code>curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install-standard.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install-modded.sh | sudo bash</code></pre></li>
+            <li>Open UDP port 27450 in your firewall or router.</li>
+            <li>Players log in with their NextGenM account. A server password isn't needed.</li>
+            <li>Put your server on the official list from your <a href="account.html">account page</a>.</li>
+          </ol>
+          <p class="small dim">Windows server builds and every option are in the <a href="https://github.com/skbenni/NextGenM#readme">README</a>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="releases" aria-labelledby="rel-h">
+      <h2 id="rel-h">Changelog and downloads</h2>
+      <div id="rel-list"><p class="dim">Loading releases…</p></div>
+    </section>
+  </main>
+
+  <footer>
+    <p>NextGenM is a fan project, MIT licensed, and not affiliated with Rockstar Games or Take-Two. You need your own copy of GTA VI.
+    Game research credits: 0x6162 and XeMo. <a href="https://github.com/skbenni/NextGenM">Source on GitHub</a>.</p>
+  </footer>
+</div>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script>
+"use strict";
+// Official server list, drawn like the launcher.
+(async () => {
+  const rows = document.getElementById("srv-rows"), detail = document.getElementById("srv-detail");
+  let list;
+  try { list = await api("/api/servers"); }
+  catch (e) { detail.innerHTML = "<h3>No list yet</h3><p class='dim'>" + esc(e.message) + "</p><p class='dim small'>Servers appear here once their owners add them on the account page.</p>"; return; }
+  if (!list.length) { detail.innerHTML = "<h3>No servers yet</h3><p class='dim'>Host one and add it from your <a href='account.html'>account page</a>.</p>"; return; }
+  const show = (i) => {
+    const s = list[i];
+    rows.querySelectorAll("button").forEach((b, j) => b.setAttribute("aria-selected", String(i === j)));
+    detail.innerHTML = "<h3>" + esc(s.name) + "</h3><p><span class='tag" + (s.mode === "modded" ? " mod" : "") + "'>" + esc(s.mode) +
+      "</span></p><p class='addr'>" + esc(s.host) + ":" + esc(s.port) + "</p><p class='dim small'>Join it from the NextGenM app on your PS5.</p>";
+  };
+  list.forEach((s, i) => {
+    const li = document.createElement("li"), b = document.createElement("button");
+    b.type = "button"; b.setAttribute("role", "option"); b.textContent = s.name;
+    b.addEventListener("click", () => show(i));
+    b.addEventListener("keydown", (e) => {
+      const k = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+      if (!k) return;
+      e.preventDefault();
+      const n = (i + k + list.length) % list.length;
+      rows.children[n].firstChild.focus(); show(n);
+    });
+    li.append(b); rows.append(li);
+  });
+  show(0);
+})();
+
+// Releases: each with its own changelog and direct downloads.
+(async () => {
+  const box = document.getElementById("rel-list"), note = document.getElementById("dl-note");
+  let all;
+  try { all = await releases(); }
+  catch (e) { box.innerHTML = "<p class='msg err'>" + esc(e.message) + "</p>"; note.textContent = ""; return; }
+  if (!all.length) { box.innerHTML = "<p class='dim'>No releases yet.</p>"; note.textContent = ""; return; }
+  const src = (r, ext) => "https://github.com/" + NGM.repo + "/archive/refs/tags/" + encodeURIComponent(r.tag_name) + ext;
+  const latest = all.find((r) => !r.prerelease) || all[0];
+  const app = latest.assets.find((a) => /launcher.*\.zip$/.test(a.name));
+  if (app) document.getElementById("dl-main").href = app.browser_download_url;
+  document.getElementById("dl-src").href = src(latest, ".zip");
+  note.textContent = "Latest release: " + latest.tag_name + ", " + new Date(latest.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+  box.innerHTML = all.map((r, i) => {
+    const files = r.assets.filter((a) => !a.name.endsWith(".sha256"))
+      .map((a) => "<li><a href='" + esc(a.browser_download_url) + "'>" + esc(a.name) + " <span class='dim'>" + size(a.size) + "</span></a></li>").join("");
+    const notes = md(r.body);
+    return "<article class='release'><div><div class='ver'>" + esc(r.tag_name) + "</div><div class='when'>" +
+      new Date(r.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) + "</div>" +
+      (r === latest ? "<div class='latest'>Latest</div>" : "") + "</div><div><ul class='files' aria-label='Downloads for " + esc(r.tag_name) + "'>" + files +
+      "<li><a href='" + src(r, ".zip") + "'>Source code (.zip)</a></li><li><a href='" + src(r, ".tar.gz") + "'>Source code (.tar.gz)</a></li></ul>" +
+      (i === 0 ? "<div class='notes'>" + notes + "</div>" : "<details><summary>Changes in " + esc(r.tag_name) + "</summary><div class='notes'>" + notes + "</div></details>") +
+      "</div></article>";
+  }).join("");
+})();
+</script>
+</body>
+</html>

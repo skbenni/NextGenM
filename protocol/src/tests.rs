@@ -73,6 +73,18 @@ fn all_messages() -> Vec<Message> {
             account: "benni_99".into(),
             message: "Welcome".into(),
         },
+        Message::AuthTicket {
+            ticket: vec![1, 2, 3],
+            proof: [6; 32],
+        },
+        Message::CharacterAsk {
+            status: character_status::TAKEN,
+            text: "taken".into(),
+        },
+        Message::Character {
+            first: "Lucia".into(),
+            last: "Caminos".into(),
+        },
     ]
 }
 
@@ -179,6 +191,45 @@ fn all_packets() -> Vec<Packet> {
             next: 65535,
             mask: 0x8000_0001,
         },
+        Packet::Account {
+            request_id: 9,
+            request: AccountRequest::Login {
+                op: ACCOUNT_REGISTER,
+                account: "Benni".into(),
+                key: [1; 32],
+                holder: [2; 32],
+            },
+        },
+        Packet::Account {
+            request_id: 10,
+            request: AccountRequest::List { start: 3 },
+        },
+        Packet::AccountReply {
+            request_id: 9,
+            reply: AccountReply::Login {
+                op: ACCOUNT_LOGIN,
+                status: auth_status::OK,
+                account_id: 4,
+                account: "Benni".into(),
+                message: "hi".into(),
+                ticket: vec![7; 140],
+            },
+        },
+        Packet::AccountReply {
+            request_id: 10,
+            reply: AccountReply::List {
+                total: 5,
+                entries: vec![
+                    ListedServer {
+                        name: "A".into(),
+                        host: "a.example".into(),
+                        port: 27450,
+                        flags: SERVER_FLAG_MODDED,
+                    };
+                    MAX_LIST_ENTRIES
+                ],
+            },
+        },
     ];
     for (i, m) in all_messages().into_iter().enumerate() {
         v.push(Packet::Rel {
@@ -241,7 +292,7 @@ fn rejects_trailing_bad_magic_and_version() {
         Err(DecodeError::VersionMismatch(9))
     );
     assert_eq!(
-        Packet::decode(b"NG\x05\x99"),
+        Packet::decode(b"NG\x06\x99"),
         Err(DecodeError::UnknownType(0x99))
     );
     // a NUL inside a string is refused (the C side could not represent it)
@@ -272,7 +323,24 @@ fn wire_layout_is_stable() {
     .unwrap();
     assert_eq!(
         b[..16],
-        [b'N', b'G', 5, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
+        [
+            b'N',
+            b'G',
+            PROTOCOL_VERSION,
+            0x01,
+            1,
+            4,
+            3,
+            2,
+            1,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA,
+            2,
+            b'a',
+            b'b'
+        ]
     );
     assert_eq!(b[16..48], [0x5A; 32]);
     assert_eq!(b[48..], [0, 0, 0]);
@@ -315,7 +383,25 @@ fn wire_layout_is_stable() {
     .unwrap();
     assert_eq!(
         r,
-        [b'N', b'G', 5, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, b'h', b'i']
+        [
+            b'N',
+            b'G',
+            PROTOCOL_VERSION,
+            0x50,
+            4,
+            3,
+            2,
+            1,
+            6,
+            5,
+            0x02,
+            0,
+            0,
+            0,
+            2,
+            b'h',
+            b'i'
+        ]
     );
     let a = Packet::Ack {
         session_token: 1,
@@ -324,7 +410,25 @@ fn wire_layout_is_stable() {
     }
     .encode()
     .unwrap();
-    assert_eq!(a, [b'N', b'G', 5, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0]);
+    assert_eq!(
+        a,
+        [
+            b'N',
+            b'G',
+            PROTOCOL_VERSION,
+            0x51,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            3,
+            0,
+            0,
+            0
+        ]
+    );
 }
 
 #[test]
@@ -451,4 +555,62 @@ fn validation_helpers() {
     assert!(seq_newer(0, u32::MAX));
     assert_eq!(Platform::from_name("PS5"), Some(Platform::Ps5));
     assert_eq!(Platform::Pc.mask_bit(), 0b1000);
+}
+
+#[test]
+fn account_layout_and_character_names() {
+    // fixed bytes, the same in client/core/tests/test_core.c
+    let p = Packet::Account {
+        request_id: 0x0403_0201,
+        request: AccountRequest::List { start: 0x0102 },
+    };
+    assert_eq!(
+        p.encode().unwrap(),
+        [
+            b'N',
+            b'G',
+            PROTOCOL_VERSION,
+            0x70,
+            1,
+            2,
+            3,
+            4,
+            ACCOUNT_LIST,
+            2,
+            1
+        ]
+    );
+    let biggest = Packet::AccountReply {
+        request_id: 1,
+        reply: AccountReply::List {
+            total: 1,
+            entries: vec![
+                ListedServer {
+                    name: "n".repeat(64),
+                    host: "h".repeat(253),
+                    port: 1,
+                    flags: 0,
+                };
+                MAX_LIST_ENTRIES
+            ],
+        },
+    };
+    assert!(biggest.encode().is_ok(), "a full page fits in one packet");
+    for ok in ["Lucia", "Jean-Luc", "O'Neil", "Mary Ann", "Müller", "Jo"] {
+        assert!(is_valid_character_part(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "J",
+        "Lucia1",
+        "-Lu",
+        "Lu-",
+        "Mary  Ann",
+        "a--b",
+        "Abcdefghijklmnopq",
+        "Lu_cia",
+        "Lu\tcia",
+    ] {
+        assert!(!is_valid_character_part(bad), "{bad}");
+    }
 }

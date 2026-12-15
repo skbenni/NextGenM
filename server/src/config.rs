@@ -53,10 +53,19 @@ pub struct Config {
     pub whitelist: bool,
     /// Modded servers: restart a resource when one of its files changes.
     pub hot_reload: bool,
-    /// Every player logs in or creates an account (once) before joining;
-    /// accounts get fixed ids (scripts: GetPlayerAccountId). Kept in
-    /// data_dir/accounts.json.
-    pub accounts: bool,
+    /// How players log in before joining (they get fixed account ids for
+    /// scripts, bans and admins, kept in data_dir/accounts.json):
+    /// "central" = with their NextGenM account (one login for every server),
+    /// "local" = with an account of this server only (`true` means the same),
+    /// "off" = no login (`false`).
+    pub accounts: Accounts,
+    /// Public Ed25519 key (64 hex digits) of the central account server whose
+    /// tickets this server accepts. Default: the official one.
+    pub central_key: String,
+    /// Modded servers with accounts: every player chooses a first and last
+    /// name on the first join (kept per account in accounts.json) and plays
+    /// under it. Off: the account name is the player's name.
+    pub character_names: bool,
     /// Players farther away than this (metres) are not sent to each other at
     /// all; 0 = everyone sees everyone. Saves bandwidth with many players.
     pub stream_distance: f32,
@@ -95,11 +104,43 @@ impl Default for Config {
             admin_password: String::new(),
             whitelist: false,
             hot_reload: false,
-            accounts: true,
+            accounts: Accounts::Central,
+            central_key: ngm_protocol::OFFICIAL_CENTRAL_KEY.into(),
+            character_names: true,
             stream_distance: 1500.0,
             near_distance: 300.0,
             far_every: 4,
             base_dir: PathBuf::from("."),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accounts {
+    Central,
+    Local,
+    Off,
+}
+
+impl<'de> Deserialize<'de> for Accounts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(Accounts::Local),
+            Raw::Bool(false) => Ok(Accounts::Off),
+            Raw::Text(t) => match t.as_str() {
+                "central" => Ok(Accounts::Central),
+                "local" => Ok(Accounts::Local),
+                "off" => Ok(Accounts::Off),
+                _ => Err(serde::de::Error::custom(
+                    "accounts must be \"central\", \"local\" or \"off\"",
+                )),
+            },
         }
     }
 }
@@ -204,6 +245,11 @@ impl Config {
                     "admins: '{a}' is no identifier (use \"account:1\", \"ip:1.2.3.4\" or \"name:Player\")"
                 )));
             }
+        }
+        if !self.central_key.is_empty()
+            && ngm_protocol::ticket::parse_public_key(&self.central_key).is_none()
+        {
+            return err("central_key must be 64 hex digits (an Ed25519 public key)");
         }
         if !self.admin_password.is_empty() && self.admin_password.len() < 8 {
             return err("admin_password must be at least 8 characters (or \"\" for no /login)");
@@ -337,6 +383,20 @@ mod tests {
         c.validate().unwrap();
         c.admin_password = "short".into();
         assert!(c.validate().is_err());
+        let mut c = Config::default();
+        c.central_key = "abc".into();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn accounts_setting() {
+        let a = |t: &str| toml::from_str::<Config>(t).map(|c| c.accounts);
+        assert_eq!(Config::default().accounts, Accounts::Central);
+        assert_eq!(a("accounts = \"local\"").unwrap(), Accounts::Local);
+        assert_eq!(a("accounts = true").unwrap(), Accounts::Local);
+        assert_eq!(a("accounts = false").unwrap(), Accounts::Off);
+        assert_eq!(a("accounts = \"off\"").unwrap(), Accounts::Off);
+        assert!(a("accounts = \"maybe\"").is_err());
     }
 
     #[test]

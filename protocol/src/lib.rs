@@ -1,4 +1,4 @@
-//! NextGenM network protocol, version 4. See `docs/PROTOCOL.md`.
+//! NextGenM network protocol, version 6. See `docs/PROTOCOL.md`.
 //!
 //! The C client (`client/core/src/ngm_protocol.c`) implements the same format;
 //! CI tests both against each other.
@@ -16,12 +16,13 @@
 
 pub mod reliable;
 pub mod secure;
+pub mod ticket;
 pub mod value;
 
 use std::fmt;
 
 pub const MAGIC: [u8; 2] = *b"NG";
-pub const PROTOCOL_VERSION: u8 = 5;
+pub const PROTOCOL_VERSION: u8 = 6;
 pub const DEFAULT_PORT: u16 = 27450;
 pub const HEADER_LEN: usize = 4;
 pub const MAX_PACKET: usize = 1200;
@@ -306,6 +307,15 @@ pub enum Message {
         account: String,
         message: String,
     },
+    /// C→S, on a server with `AUTH_FLAG_CENTRAL`: the ticket from the
+    /// central account server and
+    /// proof = [`ticket::proof`]`(X25519(holder secret, server_key), nonce, token)`.
+    AuthTicket { ticket: Vec<u8>, proof: [u8; 32] },
+    /// S→C, modded servers: `character_status::OK` (text = the chosen name)
+    /// or a request to choose a first and last name (text says why).
+    CharacterAsk { status: u8, text: String },
+    /// C→S: the character name the player chose.
+    Character { first: String, last: String },
 }
 
 pub mod msg_kind {
@@ -320,6 +330,42 @@ pub mod msg_kind {
     pub const AUTH_CHALLENGE: u8 = 0x09;
     pub const AUTH: u8 = 0x0A;
     pub const AUTH_RESULT: u8 = 0x0B;
+    pub const AUTH_TICKET: u8 = 0x0C;
+    pub const CHARACTER_ASK: u8 = 0x0D;
+    pub const CHARACTER: u8 = 0x0E;
+}
+
+/// AUTH_CHALLENGE flags: log in with an account of this server (AUTH) …
+pub const AUTH_FLAG_LOCAL: u8 = 0x01;
+/// … or with a ticket of the central account server (AUTH_TICKET).
+pub const AUTH_FLAG_CENTRAL: u8 = 0x02;
+/// Longest ticket accepted.
+pub const MAX_TICKET_LEN: usize = 256;
+
+/// CHARACTER_ASK status.
+pub mod character_status {
+    /// Accepted: the player is in the world under this name.
+    pub const OK: u8 = 0;
+    /// First join: choose a name.
+    pub const CHOOSE: u8 = 1;
+    pub const INVALID: u8 = 2;
+    pub const TAKEN: u8 = 3;
+}
+
+/// One part (first or last name) of a character name: 2–16 characters,
+/// letters, single spaces, `-` and `'`; starts and ends with a letter.
+pub fn is_valid_character_part(s: &str) -> bool {
+    let n = s.chars().count();
+    let ok_chars = s
+        .chars()
+        .all(|c| c.is_alphabetic() || c == ' ' || c == '-' || c == '\'');
+    let edges = s.chars().next().is_some_and(char::is_alphabetic)
+        && s.chars().last().is_some_and(char::is_alphabetic);
+    let no_runs = !s
+        .chars()
+        .zip(s.chars().skip(1))
+        .any(|(a, b)| !a.is_alphabetic() && !b.is_alphabetic());
+    (2..=16).contains(&n) && ok_chars && edges && no_runs
 }
 
 /// Accounts: PBKDF2 rounds clients use to turn a password into a key.
@@ -337,6 +383,8 @@ pub mod auth_status {
     pub const TOO_MANY_TRIES: u8 = 5;
     pub const BANNED: u8 = 6;
     pub const NOT_WHITELISTED: u8 = 7;
+    /// The central ticket is invalid or expired: log in again.
+    pub const TICKET_INVALID: u8 = 8;
 }
 
 /// Account names: 3–24 characters, letters, digits, `_` and `-`.
@@ -455,7 +503,78 @@ pub enum Packet {
         next: u16,
         mask: u32,
     },
+    /// C→central (inside SEALED): a request; repeated with the same
+    /// `request_id` until the reply arrives.
+    Account {
+        request_id: u32,
+        request: AccountRequest,
+    },
+    /// central→C (inside SEALED): the answer to `request_id`.
+    AccountReply {
+        request_id: u32,
+        reply: AccountReply,
+    },
 }
+
+/// What a client asks the central account server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccountRequest {
+    /// `op` ACCOUNT_LOGIN or ACCOUNT_REGISTER. key = PBKDF2 of the password
+    /// with `CENTRAL_SALT` (as for AUTH); holder = the X25519 public key the
+    /// ticket is bound to.
+    Login {
+        op: u8,
+        account: String,
+        key: [u8; 32],
+        holder: [u8; KEY_LEN],
+    },
+    /// The official server list from entry `start` on.
+    List { start: u16 },
+}
+
+/// The central account server's answers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccountReply {
+    /// `status`: `auth_status`. On OK `ticket` is set.
+    Login {
+        op: u8,
+        status: u8,
+        account_id: u32,
+        account: String,
+        message: String,
+        ticket: Vec<u8>,
+    },
+    /// Part of the official server list (`total` entries in all).
+    List {
+        total: u16,
+        entries: Vec<ListedServer>,
+    },
+}
+
+/// An entry of the official server list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedServer {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    /// `SERVER_FLAG_*` as the owner registered it.
+    pub flags: u8,
+}
+
+pub const ACCOUNT_LOGIN: u8 = 0;
+pub const ACCOUNT_REGISTER: u8 = 1;
+pub const ACCOUNT_LIST: u8 = 2;
+/// Official list entries per ACCOUNT_REPLY at most.
+pub const MAX_LIST_ENTRIES: usize = 3;
+/// The salt every client uses for central accounts (with the lower-case
+/// account name, as for AUTH).
+pub const CENTRAL_SALT: [u8; AUTH_SALT_LEN] = *b"NextGenM central";
+/// Public Ed25519 key (hex) of the official central account server: game
+/// servers accept its tickets by default (`central_key`). Empty until the
+/// project's central server runs; see docs/CENTRAL.md.
+pub const OFFICIAL_CENTRAL_KEY: &str = "";
+/// Default UDP port of the central account server.
+pub const CENTRAL_PORT: u16 = 27460;
 
 pub mod kind {
     pub const HELLO: u8 = 0x01;
@@ -476,6 +595,8 @@ pub mod kind {
     pub const ACK: u8 = 0x51;
     /// An encrypted packet, see [`secure`].
     pub const SEALED: u8 = 0x60;
+    pub const ACCOUNT: u8 = 0x70;
+    pub const ACCOUNT_REPLY: u8 = 0x71;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,6 +706,9 @@ impl Message {
             Message::AuthChallenge { .. } => msg_kind::AUTH_CHALLENGE,
             Message::Auth { .. } => msg_kind::AUTH,
             Message::AuthResult { .. } => msg_kind::AUTH_RESULT,
+            Message::AuthTicket { .. } => msg_kind::AUTH_TICKET,
+            Message::CharacterAsk { .. } => msg_kind::CHARACTER_ASK,
+            Message::Character { .. } => msg_kind::CHARACTER,
         }
     }
 
@@ -665,6 +789,21 @@ impl Message {
                 w.str(account)?;
                 w.str(message)?;
             }
+            Message::AuthTicket { ticket, proof } => {
+                if ticket.len() > MAX_TICKET_LEN {
+                    return Err(EncodeError::TooLarge);
+                }
+                w.blob(ticket)?;
+                w.0.extend_from_slice(proof);
+            }
+            Message::CharacterAsk { status, text } => {
+                w.u8(*status);
+                w.str(text)?;
+            }
+            Message::Character { first, last } => {
+                w.str(first)?;
+                w.str(last)?;
+            }
         }
         Ok(())
     }
@@ -736,6 +875,24 @@ impl Message {
                 account: r.str()?,
                 message: r.str()?,
             },
+            msg_kind::AUTH_TICKET => {
+                let ticket = r.blob()?;
+                if ticket.len() > MAX_TICKET_LEN {
+                    return Err(DecodeError::TooManyEntries);
+                }
+                Message::AuthTicket {
+                    ticket,
+                    proof: r.sha()?,
+                }
+            }
+            msg_kind::CHARACTER_ASK => Message::CharacterAsk {
+                status: r.u8()?,
+                text: r.str()?,
+            },
+            msg_kind::CHARACTER => Message::Character {
+                first: r.str()?,
+                last: r.str()?,
+            },
             other => return Err(DecodeError::UnknownType(other)),
         })
     }
@@ -770,6 +927,8 @@ impl Packet {
             Packet::Chunk { .. } => kind::CHUNK,
             Packet::Rel { .. } => kind::REL,
             Packet::Ack { .. } => kind::ACK,
+            Packet::Account { .. } => kind::ACCOUNT,
+            Packet::AccountReply { .. } => kind::ACCOUNT_REPLY,
         }
     }
 
@@ -947,6 +1106,67 @@ impl Packet {
                 w.u16(*next);
                 w.u32(*mask);
             }
+            Packet::Account {
+                request_id,
+                request,
+            } => {
+                w.u32(*request_id);
+                match request {
+                    AccountRequest::Login {
+                        op,
+                        account,
+                        key,
+                        holder,
+                    } => {
+                        w.u8(*op);
+                        w.str(account)?;
+                        w.0.extend_from_slice(key);
+                        w.0.extend_from_slice(holder);
+                    }
+                    AccountRequest::List { start } => {
+                        w.u8(ACCOUNT_LIST);
+                        w.u16(*start);
+                    }
+                }
+            }
+            Packet::AccountReply { request_id, reply } => {
+                w.u32(*request_id);
+                match reply {
+                    AccountReply::Login {
+                        op,
+                        status,
+                        account_id,
+                        account,
+                        message,
+                        ticket,
+                    } => {
+                        if ticket.len() > MAX_TICKET_LEN {
+                            return Err(EncodeError::TooLarge);
+                        }
+                        w.u8(*op);
+                        w.u8(*status);
+                        w.u32(*account_id);
+                        w.str(account)?;
+                        w.str(message)?;
+                        w.blob(ticket)?;
+                    }
+                    AccountReply::List { total, entries } => {
+                        if entries.len() > MAX_LIST_ENTRIES {
+                            return Err(EncodeError::TooManyEntries);
+                        }
+                        w.u8(ACCOUNT_LIST);
+                        w.u8(auth_status::OK);
+                        w.u16(*total);
+                        w.u8(entries.len() as u8);
+                        for e in entries {
+                            w.str(&e.name)?;
+                            w.str(&e.host)?;
+                            w.u16(e.port);
+                            w.u8(e.flags);
+                        }
+                    }
+                }
+            }
         }
         if w.0.len() > MAX_PACKET {
             return Err(EncodeError::TooLarge);
@@ -1113,6 +1333,66 @@ impl Packet {
                 next: r.u16()?,
                 mask: r.u32()?,
             },
+            kind::ACCOUNT => {
+                let request_id = r.u32()?;
+                let request = match r.u8()? {
+                    op @ (ACCOUNT_LOGIN | ACCOUNT_REGISTER) => AccountRequest::Login {
+                        op,
+                        account: r.str()?,
+                        key: r.sha()?,
+                        holder: r.sha()?,
+                    },
+                    ACCOUNT_LIST => AccountRequest::List { start: r.u16()? },
+                    _ => return Err(DecodeError::BadValue),
+                };
+                Packet::Account {
+                    request_id,
+                    request,
+                }
+            }
+            kind::ACCOUNT_REPLY => {
+                let request_id = r.u32()?;
+                let op = r.u8()?;
+                let status = r.u8()?;
+                let reply = match op {
+                    ACCOUNT_LOGIN | ACCOUNT_REGISTER => {
+                        let account_id = r.u32()?;
+                        let account = r.str()?;
+                        let message = r.str()?;
+                        let ticket = r.blob()?;
+                        if ticket.len() > MAX_TICKET_LEN {
+                            return Err(DecodeError::TooManyEntries);
+                        }
+                        AccountReply::Login {
+                            op,
+                            status,
+                            account_id,
+                            account,
+                            message,
+                            ticket,
+                        }
+                    }
+                    ACCOUNT_LIST => {
+                        let total = r.u16()?;
+                        let n = r.u8()? as usize;
+                        if n > MAX_LIST_ENTRIES {
+                            return Err(DecodeError::TooManyEntries);
+                        }
+                        let mut entries = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            entries.push(ListedServer {
+                                name: r.str()?,
+                                host: r.str()?,
+                                port: r.u16()?,
+                                flags: r.u8()?,
+                            });
+                        }
+                        AccountReply::List { total, entries }
+                    }
+                    _ => return Err(DecodeError::BadValue),
+                };
+                Packet::AccountReply { request_id, reply }
+            }
             other => return Err(DecodeError::UnknownType(other)),
         };
         if r.pos != buf.len() {

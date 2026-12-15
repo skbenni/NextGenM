@@ -63,7 +63,7 @@ pub async fn run_with_console(
         "connections are encrypted"
     );
     let mut lobby = Lobby::new(cfg, Instant::now());
-    lobby.set_server_key(transport.public_key());
+    lobby.set_server_secret(transport.secret());
     let mut ticker = tokio::time::interval(lobby.tick_interval());
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buf = vec![0u8; MAX_DATAGRAM + 1];

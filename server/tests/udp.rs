@@ -108,7 +108,7 @@ async fn two_clients_see_each_other_over_udp() {
     let dir = std::env::temp_dir().join(format!("ngm-udp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = Config {
-        accounts: false,
+        accounts: ngm_server::config::Accounts::Off,
         data_dir: dir.to_string_lossy().into_owned(),
         ..Config::default()
     };
