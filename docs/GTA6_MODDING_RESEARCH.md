@@ -138,11 +138,39 @@ VI:MP's current [`docs/NUI.md`](https://github.com/VI-MP/VI-MP/blob/main/docs/NU
 
 The same project has two distinct pause approaches. Current [`client/pausekeep.h`](https://github.com/VI-MP/VI-MP/blob/main/client/pausekeep.h) keeps a multiplayer script running under the menu, detects a stopped game clock, and repeatedly asks the game to unpause while players are connected. Its optional `pause_block` is much more build-sensitive: it first verifies exact bytes and game build 1.0.2.1, then patches two pause-related code sites; if the signatures differ, it leaves the game untouched. A separate [open fork PR #178](https://github.com/VI-MP/VI-MP/pull/178) proposes a server-controlled custom pause menu by intercepting Escape and opening selected frontend menus. Its author reports testing Escape-to-custom-menu and the settings button in build 1.0.2.1, but not opening the game's multiplayer pause menu; the PR is not merged.
 
+### HUD text, health reads, prompts, and map markers
+
+VI:MP's [`docs/CLIENT-API.md`](https://github.com/VI-MP/VI-MP/blob/main/docs/CLIENT-API.md) documents 6,829 GTA VI native entries for Xbox build 1.0.2.1. Named natives are available to Lua using FiveM-style PascalCase; `Citizen.InvokeNative` is also available, but `vimp.asi` only accepts native IDs in its build-specific [`natives_fivem.inc`](https://github.com/VI-MP/VI-MP/blob/main/client/natives_fivem.inc). A client resource can read the local player's health and maximum health directly:
+
+```lua
+local ped = PlayerPedId()
+local health = GetEntityHealth(ped)
+local maximum = GetEntityMaxHealth(ped, false)
+```
+
+The maximum matters: the native health value is not a portable 0–100 percentage. Check `ped ~= 0`, `maximum > 0`, and death state before drawing a ratio. For another player, VI:MP exposes `GetPlayerPed(playerIdx)`; it returns `0` when that player is outside the client's streaming range, so a missing ped is not zero health. The actual native calls appear in VI:MP's [NPC/combat code](https://github.com/VI-MP/VI-MP/blob/main/client/npcsync.h) and in ViceHook's [menu self-test](https://github.com/0x000NULL/vicehook/blob/main/menu/menu.cpp), which prints `GET_ENTITY_HEALTH` alongside `GET_ENTITY_MAX_HEALTH`.
+
+For plain text without a web page, VI:MP's experimental Lua drawing API (`resource_drawing=1`, disabled by default) queues `DrawVimpText`, `MeasureVimpText`, and `DrawVimpRect` commands. Positions and sizes use 1080p design pixels scaled by `ui_scale`; text is UTF-8 but limited to 256 bytes, only the `plain` font is accepted, and all resources share a 256-command-per-frame limit. Resources must redraw every frame; commands are cleared on the next frame and when a resource stops. Draws are composed after the built-in HUD and voice UI, before settings and F8. The implementation validates finite/ranged arguments and errors when drawing is disabled or over budget; see the [release note](https://github.com/VI-MP/VI-MP/blob/main/docs/releases/v0.3.3-beta.3.md) and [`client/scripts.cpp`](https://github.com/VI-MP/VI-MP/blob/main/client/scripts.cpp).
+
+For an actual GTA VI interaction prompt, `UiPromptRegisterBegin` → `UiPromptSetControlAction` → `UiPromptSetText` → `UiPromptSetStandardMode` → `UiPromptRegisterEnd` uses the game's bottom-right prompt UI. VI:MP automatically attaches script prompts to its group, adds them to the prompt manager each frame, and deletes them when the resource stops. Text can be a plain string or an existing game label hash; the action setter returns one of four control slots or `4` when refused. This is different from drawing a custom HUD panel.
+
+ViceHook's plugin SDK offers another boundary: `drawRect`, `drawText`, `drawImage`, `getTextWidth`, and `showNotification`. Its [`src/overlay.cpp`](https://github.com/0x000NULL/vicehook/blob/main/src/overlay.cpp) says this is not a GTA drawing native: Direct2D/DirectWrite paints a transparent, click-through layered window over the game (with a software/GDI text fallback), and the list is repainted only where it changes. Coordinates are normalized to the window; draw each frame. This avoids changing the game's UI, but it is a separate window and does not work over exclusive-fullscreen mode.
+
+For map/minimap UI, ViceHook's `mapMarkerAdd`, `mapMarkerAddForEntity`, `mapMarkerMove`, `mapMarkerRemove`, and `mapMarkerName` wrap the game's blip functions. A marker can sit at a coordinate or follow an entity (the plugin updates the latter each frame); a name is a hash of an existing game text label, not arbitrary text. Markers are removed on plugin reload and the calls are script-thread-only. The project includes in-game self-test logs for position and entity-follow behavior on Larp and VIctory.
+
+Other non-sync hooks include ViceHook's `phoneAppAdd`/`phoneAppRemove` (a tile on the game's phone; the label and screen require a UI mod made from game files), `getVehicleParts`/`addVehiclePart`/`removeVehiclePart`, and `nativeWatch` (observes calls made by game scripts). These APIs have different thread/lifecycle requirements: model spawning, weapon changes, markers, and vehicle-part changes require the game script fiber; a `nativeWatch` callback can arrive on several game threads and must return immediately without calling natives. The [plugin reference](https://github.com/0x000NULL/vicehook/blob/main/docs/PLUGINS.md) documents these limits.
+
 ### Small but important plugin edge cases
 
 ViceHook has open reports for two easily missed integration hazards: [issue #58](https://github.com/0x000NULL/vicehook/issues/58) says map-marker natives are refused off the game script thread even though one API can still return success, and the marker collection is walked concurrently without a lock; [issue #59](https://github.com/0x000NULL/vicehook/issues/59) describes a phone UI focus flag that remains stale after the phone closes until another focus event arrives. These are reports, not landed fixes. They reinforce two adapter rules: surface a rejected native call instead of returning success-shaped state, and observe lifecycle/close events as well as open/focus events.
 
 ## What this means for NextGenM
+
+### Reading health and showing a persistent HUD
+
+NextGenM already has `health` and `armour` in `PlayerState` (0–100, `255` unknown), and its Lua API exposes `GetPlayerHealth(id)` / `GetPlayerArmour(id)` as `nil` when the game port cannot read them. However, the current PS5 adapter explicitly initializes those values as unknown because it has not established the GTA VI addresses for health or armour; the protocol field alone does not mean the value is implemented. A port should first use a supported native where available, or verify its own build-specific reader, then normalize `health / maximum` to 0–100 and preserve the unknown sentinel when the read is unavailable.
+
+The current `ngm_game_api` has a short-lived `notify` callback but no persistent HUD drawing callback. Keep native reads and rendering in the game/platform adapter: `get_local_state` fills the values for network/scripts, while an optional frame/UI callback (or a resource UI layer) would be needed for a health bar that stays on screen. Choose among game-native prompts for interaction hints, a per-frame lightweight text/rectangle API for small HUDs, and NUI for full HTML menus; these have different fullscreen, focus, and cleanup behavior.
 
 ### Clock and weather
 
