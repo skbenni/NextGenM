@@ -7,6 +7,7 @@
 
 - **Passenger state is already representable in NextGenM's wire format.** `vehicle_owner` identifies whose car is authoritative and `seat` identifies the driver's or passenger's seat. Server script events also expose vehicle entry/exit. The hard part is the game adapter: mapping the wire seat to the game's seat numbering, creating/finding the right car, and keeping the player in that seat without the game's own jacking/seat-selection tasks undoing it. See [our protocol](PROTOCOL.md#player-fields-version-5), [scripting API](SCRIPTING.md), and [`ngm_game_api`](../client/core/include/ngm_game.h).
 - **Clock and weather are not part of NextGenM's current `PlayerState` or game API.** The clean pattern in other projects is a separate server-owned world state, delivered on join and on changes, with clients extrapolating time locally and applying corrections on the game thread. Weather needs an explicit target and transition state, not just a one-time native call.
+- **Other public projects expose useful alternatives:** ProjectVI's timestamped `WORLD` packet, Altify MP's client-hosted world and entity-selection hysteresis, and Sawgrass's per-bucket world state and ambient-population policy. These complement the ReVIved-MP/VI-MP approaches below; none makes its implementation portable across game builds.
 - **Do not copy native hashes or memory offsets between ports/builds.** The sources below target different GTA VI builds and launch layers. Keep the platform/build-specific calls behind `ngm_game_api`; add multiplayer policy and wire state to the platform-neutral core/server.
 
 ## ReVIved-MP (formerly SixM)
@@ -164,6 +165,38 @@ Other non-sync hooks include ViceHook's `phoneAppAdd`/`phoneAppRemove` (a tile o
 
 ViceHook has open reports for two easily missed integration hazards: [issue #58](https://github.com/0x000NULL/vicehook/issues/58) says map-marker natives are refused off the game script thread even though one API can still return success, and the marker collection is walked concurrently without a lock; [issue #59](https://github.com/0x000NULL/vicehook/issues/59) describes a phone UI focus flag that remains stale after the phone closes until another focus event arrives. These are reports, not landed fixes. They reinforce two adapter rules: surface a rejected native call instead of returning success-shaped state, and observe lifecycle/close events as well as open/focus events.
 
+## Additional world simulation and editor projects
+
+### ProjectVI: timestamped world snapshot
+
+[ProjectVI](https://github.com/Tronkster/ProjectVI) defines a dedicated server-to-client `WORLD` message with server time, in-game seconds after midnight, clock scale, weather name, and blend duration. The server sends it on join and on world-state changes; clients extrapolate the clock locally rather than requiring a packet every tick. Its protocol specifically says a clock-only change must not restart an in-progress weather blend. The C# world API constrains the clock scale and transition duration and raises a weather-changed callback only when the weather actually changes. This is a useful wire-contract example, but the project's own notes distinguish protocol/bot tests from in-game verification and target a different runtime/build.
+
+### Altify MP: host-owned world and stable entity selection
+
+[Altify MP](https://github.com/Altify-Developing/altify-mp) uses a player host for shared time, weather, peds, and traffic; it has no host migration, so the session ends when the host leaves. Its entity selector chooses nearby vehicles/peds within a fixed budget, ranks by distance to any player, retains already-streamed entities with a 10 m grace distance, and delays network-ID reuse for five seconds after despawn. The README reports shared car riding but incomplete shared driving and says real players across real routers had not been tested. Its loopback/bot tests cover loss and jitter, but do not replace real-network gameplay tests.
+
+### Sawgrass: routing buckets and ambient-population policy
+
+[Sawgrass](https://github.com/grass-mp/sawgrass) documents a server-authoritative ECS, interest management, ownership, and routing buckets with separate clock/weather per bucket. Its [ambient-population note](https://github.com/grass-mp/sawgrass/blob/main/docs/ambient-population.md) recommends suppressing local random peds/traffic and showing network-owned entities instead of trying to replicate each client's independently generated population. The tradeoffs it cites are nondeterminism, duplicate entities, ownership hand-offs, and bandwidth. Its README reports large bot/load-test targets, but also says the client/server implementation is unpublished and in-game behavior is not fully human-verified; treat scale and gameplay claims as project-reported.
+
+### Public ReVIved-MP fork experiments
+
+Forks add distinct ideas that are not necessarily part of upstream:
+
+- [Mathiasrex2003's fork](https://github.com/Mathiasrex2003/ReVIved-MP/blob/main/server/src/worldsim.rs) adds an optional virtual ambient host that generates deterministic orbiting cars and peds around a player cluster and relays them at 10 Hz. The source notes they lack drivers, parked state, outfits, and police behavior; tests are server-side harnesses, not gameplay verification.
+- [DefiledSpec's fork](https://github.com/DefiledSpec/ReVIved-MP/blob/main/docs/PLUGIN-ARCHITECTURE.md) adds resource/plugin hosting, client scripts/native bridge, WebView UI, and proximity/radio voice. Its architecture targets a 0.3 ms game-thread budget and moves HTTP, audio, and UI work off that thread. This is fork-only.
+- [criminalist's older divergent fork](https://github.com/criminalist/ReVIved-MP) contains commits describing per-frame processing caps and applying vehicle appearance on spawn rather than waiting for polling. It is substantially behind upstream, so these are historical implementation lessons rather than current upstream features.
+
+These are observations of public branches/commits; GitHub does not expose uncommitted local working-tree changes. Fork branch and commit counts can change after the review date.
+
+### Scene and object editors
+
+[ProjectShades](https://github.com/nass01900/ProjectShades) advertises a PC Scene Studio with props/NPCs, saved scenes, free camera, keyframe sequencing, Lua addons, and world time/weather/water controls. Its scripting guidance requires yielding with `wait()` rather than running an unbounded loop. The project marks features experimental; this is a trainer/editor feature list, not evidence of multiplayer synchronization.
+
+[VIctoryTrainer's world-editor preview](https://github.com/Keel62155/VIctoryTrainer/blob/main/WORLD-EDITOR-2.2.0.md) describes bounded object tracking, grouped transforms, collision/visibility/freeze controls, duplicate/attach/detach, undo/redo, and import/export of model keys and transforms. Its notes flag the preview as unverified in gameplay, omit undo for spawn/delete/attachments, and warn that grouped operations may partially apply. This suggests separating approved, persistent network object state from the editor's local manipulations rather than blindly broadcasting native calls.
+
+[VI-Patch](https://github.com/ZiZc3/VI-Patch) reports a weather-fix option for PS5 build `01.002.001` and warns against enabling two weather-fix variants simultaneously. It also lists camera and visual-effect toggles; these are local menu capabilities, not a sync protocol.
+
 ## What this means for NextGenM
 
 ### Reading health and showing a persistent HUD
@@ -205,6 +238,7 @@ LuzLink shows a protocol-side save pattern: mission completion can stage a guest
 3. Extrapolate between snapshots using a monotonic local clock. Correct clock drift only past a threshold; distinguish fixed, frozen, real-time, and per-client/off modes.
 4. Apply the state only through a platform/game-thread callback. Add a yield/ownership rule for script resources and menus so they do not fight the server.
 5. Test two actual game instances for late join, clock wrap at midnight, pause/frozen clocks, repeated weather transitions, and resource override/resume. Protocol unit tests alone do not prove native behavior.
+6. Choose an explicit ambient population model (local suppression, client-hosted areas, or server simulation) and make the scope per routing bucket/world instance where needed. Define selection hysteresis and delayed network-ID reuse to avoid stream churn and stale-ID collisions.
 
 ### Passenger seats
 
