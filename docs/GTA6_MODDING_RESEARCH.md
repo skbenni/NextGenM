@@ -1,0 +1,127 @@
+# GTA VI modding and multiplayer research
+
+**Reviewed:** 2026-12-16
+**Scope:** public GitHub repositories, source code, documentation, and selected pull-request discussions. This is a source-based comparison, not a claim that every GTA VI repository on GitHub was found. GitHub search is indexed and incomplete; repositories with no verifiable implementation are not treated as proof that a feature works.
+
+## Summary for NextGenM
+
+- **Passenger state is already representable in NextGenM's wire format.** `vehicle_owner` identifies whose car is authoritative and `seat` identifies the driver's or passenger's seat. Server script events also expose vehicle entry/exit. The hard part is the game adapter: mapping the wire seat to the game's seat numbering, creating/finding the right car, and keeping the player in that seat without the game's own jacking/seat-selection tasks undoing it. See [our protocol](PROTOCOL.md#player-fields-version-5), [scripting API](SCRIPTING.md), and [`ngm_game_api`](../client/core/include/ngm_game.h).
+- **Clock and weather are not part of NextGenM's current `PlayerState` or game API.** The clean pattern in other projects is a separate server-owned world state, delivered on join and on changes, with clients extrapolating time locally and applying corrections on the game thread. Weather needs an explicit target and transition state, not just a one-time native call.
+- **Do not copy native hashes or memory offsets between ports/builds.** The sources below target different GTA VI builds and launch layers. Keep the platform/build-specific calls behind `ngm_game_api`; add multiplayer policy and wire state to the platform-neutral core/server.
+
+## ReVIved-MP (formerly SixM)
+
+**Most directly relevant source implementation:** [ReVIved-MP](https://github.com/ReVIvedMP/ReVIved-MP); [SixM is archived and says it moved here](https://github.com/ReVIvedMP/SixM).
+
+### Weather: source state, server authority, and correction
+
+The protocol's `WorldWeather` event carries `(prev, next, blend)`: both weather hashes and the blend fraction currently used by the game. Each client reports its local state every five seconds. The server chooses one authority (ambient-world host, otherwise the lowest player ID), relays only that authority's state, caches the latest value, and sends it to late joiners. This avoids clients independently deciding the weather. See [`docs/protocol.md`](https://github.com/ReVIvedMP/ReVIved-MP/blob/60ea182faa435df8e221008595c40b3746dcb779/docs/protocol.md) and the [Event 15 task / two-game test record](https://github.com/ReVIvedMP/ReVIved-MP/blob/60ea182faa435df8e221008595c40b3746dcb779/tasks/a113-weather-sync-event-15-wor-e85f.md).
+
+In [`client/src/game/dedicated.rs`](https://github.com/ReVIvedMP/ReVIved-MP/blob/60ea182faa435df8e221008595c40b3746dcb779/client/src/game/dedicated.rs#L4542), the game side:
+
+1. Reads `GET_CURR_WEATHER_STATE` once per second into the previous hash, next hash, and blend fraction.
+2. Consumes the latest network-authority state and calls `SET_CURR_WEATHER_STATE` only when a hash differs or the blend fraction differs by more than `0.03`.
+3. Publishes the state it observed/applied back to the session.
+
+The protocol description records a two-game test in which the joining game followed three successive host weather changes. The implementation is build-specific; the hashes and native argument layout are not portable.
+
+### Clock: infer the game's pace between server updates
+
+The client caches the last server clock value and its local monotonic receive time. Clock updates arrive every 30 seconds; between them the client estimates real seconds per game-minute from successive server samples, advances the server time locally, and compares the game clock at most every 700 ms. It corrects when the difference reaches a minute, rather than resetting the clock on every network packet. `REVIVED_CLOCK_SYNC=0` disables this behavior. See [`dedicated.rs`](https://github.com/ReVIvedMP/ReVIved-MP/blob/60ea182faa435df8e221008595c40b3746dcb779/client/src/game/dedicated.rs#L7755) and the `Clock` event in [`client/src/core/session.rs`](https://github.com/ReVIvedMP/ReVIved-MP/blob/60ea182faa435df8e221008595c40b3746dcb779/client/src/core/session.rs).
+
+### Passenger seat and vehicle ownership
+
+The local reader follows the game's entity/component tables to find the player's vehicle and seat. `vehicle.rs` documents the observed ECS components and scans the vehicle seat manager; it encodes the driver as `0`, any other seat as `seat-index + 1`, and uses `0xff` when it cannot read the seat. The wire protocol distinguishes the sender's own car from another player's car, so a passenger does not become an accidental second owner of the vehicle. See [`client/src/game/vehicle.rs`](https://github.com/ReVIvedMP/ReVIved-MP/blob/60ea182faa435df8e221008595c40b3746dcb779/client/src/game/vehicle.rs).
+
+On the receiving side, `dedicated.rs` converts that representation back to the native's seat numbering (`seat - 2`), checks that the seat exists and is free, and falls back to the first free passenger seat. It verifies that the ped ended up in the intended car and records moved/no-seat counters. A documented off-by-one error previously put a front passenger in the wrong slot and could close the second game; the correction is explicit in the implementation and [A92 findings](https://github.com/ReVIvedMP/ReVIved-MP/blob/60ea182faa435df8e221008595c40b3746dcb779/docs/findings/a92-grey-areas.md#8-passengers-bikes-boats-aircraft).
+
+`docs/ideas.md` still contains an older passenger idea, so treat that file as a backlog snapshot, not the current feature status. Prefer the code and the A125 implementation notes.
+
+### Fork / not-yet-main work
+
+At review time, [PR #3](https://github.com/ReVIvedMP/ReVIved-MP/pull/3) was open from the `TeamViceM/ReVIved-MP` fork against `main`. Its code rejects non-finite/out-of-world player or vehicle positions before the server stores and relays state, and filters invalid vehicle positions before creating a copy. It does not alter the wire format. This is a useful review-time finding: validate both player and attached vehicle transforms before any client acts on them.
+
+## VI:MP
+
+**Project:** [VI-MP](https://github.com/VI-MP/VI-MP), a separate GTA VI multiplayer implementation. Its sync document explicitly distinguishes the *design* from features verified in the game.
+
+### World synchronization
+
+[`client/worldsync.h`](https://github.com/VI-MP/VI-MP/blob/main/client/worldsync.h) applies a server `WORLD` blob containing hour/minute/second, clock mode and rate, weather ID, and weather blend duration. The server sends it when a client joins, every 30 seconds, and when world settings change. The client:
+
+- Extrapolates the server's minute using the elapsed local time and configured milliseconds per game-minute.
+- Checks the game clock once a second; it calls `SET_CLOCK_TIME` only when forced, frozen, or at least two minutes off.
+- Uses the game's clock-scale native when available and `PAUSE_CLOCK` for a frozen clock.
+- Sets a weather target and, when supported, advances `SET_CURR_WEATHER_STATE` every frame for the configured blend duration; otherwise it switches directly.
+- Yields clock/weather control for ten seconds after a resource changes the world, then resumes server control.
+
+The resource-yield behavior is important when a trainer, script resource, and multiplayer world policy can all write the same game state. See also the server-side clock mode and scale changes in [PR #142](https://github.com/VI-MP/VI-MP/pull/142). That PR's own test notes say its server simulation passed but it did **not** test in-game clock convergence.
+
+### Vehicles and actual passenger behavior
+
+The [sync design](https://github.com/VI-MP/VI-MP/blob/main/docs/SYNC-V2.md) treats the vehicle as its own network entity owned by its driver. A player's vehicle node references the vehicle ID and seat; enter/leave are separate events. The receiving game creates/moves the vehicle first, then seats the player copy. Its mirror test reports both seat match and vehicle-copy distance. This ownership split prevents each passenger from sending competing transforms for the same car.
+
+The development PRs contain the most useful passenger failure reports and experiments:
+
+- [PR #104](https://github.com/VI-MP/VI-MP/pull/104): the game started a carjack after a passenger had sat down, even with no key pressed. The fix watches `IS_PED_JACKING` and the preceding task, clears the task, and re-seats the ped; it warps into a moving car rather than trying to walk after it. The PR reports bot-driven 20-second tests, but says it was **not tested with two real players**.
+- [PR #182](https://github.com/VI-MP/VI-MP/pull/182): subsequent bot tests found that a remote driver's copy must be made the vehicle's exclusive driver while another player rides along. It also details task cadence and jump/aiming corrections. Passenger tests report 4/4 parked and 4/4 moving in VODKA; these are controlled bot/game tests, not a public-service load test.
+- [PR #157](https://github.com/VI-MP/VI-MP/pull/157): a passenger's exit order had to be repeated until the ped was actually out; the guard must not resume and force it back into the seat mid-exit. Its body says the decision tests passed but it was not built into the client or tried in game.
+- [PR #199](https://github.com/VI-MP/VI-MP/pull/199): a passenger's copy was asked to drive-by, but the task did nothing because the copy had no weapon. The proposed fix gives/draws the weapon on an aiming passenger copy. The PR explicitly says the fix was **not tested in game**.
+
+These PRs came from contributor forks and target `develop`, not `main`. Their details are valuable leads, but check whether a specific change has been promoted to the default branch before assuming it is shipped.
+
+## LuzLink: two-player co-op and shared world state
+
+[LuzLink](https://github.com/acuteflower/luzlink) is a two-player story-mode co-op project using a host/P2P model, not a public dedicated-server architecture. Its code shows two useful patterns beyond player snapshots:
+
+- [`core/src/vehicles.cpp`](https://github.com/acuteflower/luzlink/blob/main/core/src/vehicles.cpp) encodes seat claim/grant/deny/release actions with a vehicle ID, sequence, seat, and reason; the decoder validates the action, reserved byte, and seat range. Its `Boarding::step` state machine waits for the requested seat, then falls back to a warp if boarding cannot complete or the vehicle is moving too fast for the walk-in path.
+- [`core/src/vehowner.cpp`](https://github.com/acuteflower/luzlink/blob/main/core/src/vehowner.cpp) models vehicle actions as sequenced request/ack events. The vehicle owner decides whether to grant a takeover and can reject it when the vehicle is unknown, mission-pinned, player-driven, locked, or lacks an NPC driver. A short owner-side yield window lets the accepted seat/driver change complete without racing the previous owner.
+- [`core/src/worldstate.cpp`](https://github.com/acuteflower/luzlink/blob/main/core/src/worldstate.cpp) uses host snapshots and sequenced diffs for IPL/interior-set changes, with epochs to distinguish a fresh world and a guest baseline so local state can be restored when leaving. This is world-state synchronization, **not** evidence of time/weather synchronization.
+
+Its release notes advertise passenger boarding fallbacks and collision guards, but the source above is the evidence for the owner arbitration and world-state protocol. The repository had no open GitHub issues at review time.
+
+## In-game menus and native access
+
+### OpenLeonidaLoader / Leonida Menu (PS5)
+
+[OpenLeonidaLoader](https://github.com/bizkut/OpenLeonidaLoader) reconstructs the Leonida PS5 menu for a specific build (`PPSA38500 01.002.001`). Its [`hooks.c`](https://github.com/bizkut/OpenLeonidaLoader/blob/main/LeonidaMenu/src/hooks.c) includes [`hook_world.inc`](https://github.com/bizkut/OpenLeonidaLoader/blob/main/LeonidaMenu/src/hook_world.inc) from the game's script hook. The hook runs `time_tick`, `wind_tick`, and `water_tick` as part of the per-frame script update:
+
+- `time_tick` reads the game's clock fields, tracks local console time through loader-supplied time conversion functions, calls `SET_CLOCK_TIME` for sync/manual requests, and repeatedly sets a saved time when freeze is enabled.
+- Weather controls call native handlers for a chosen weather/reset. Wind and cloud controls also save and patch the current/next/extra weather rows directly, then restore the originals when disabled.
+- Water controls find the water parameter hash in the game's sorted index, save the original parameters and weather-row hashes, apply a preset, and restore them on exit.
+
+This is a local menu/hook, not multiplayer synchronization. Its raw addresses, structures, and hashes are tied to the PS5 build and must not be copied into NextGenM's other platform adapters.
+
+### ViceHook / ViceMenu (PC Xbox build)
+
+[ViceHook](https://github.com/0x000NULL/vicehook) explicitly supports offline story mode only. Its README and [`src/core.cpp`](https://github.com/0x000NULL/vicehook/blob/main/src/core.cpp) describe a different integration boundary: locate the mapped game image, bind native handlers by their native IDs, detour the frequently called `PLAYER_PED_ID` handler, and tick `.asi`/Lua plugin code on the game's script-update path. Native calls are guarded and logged. This is a reusable model for a PC plugin API, but not a multiplayer protocol or permission to write game memory from the platform-neutral network core.
+
+### Other menu repositories
+
+[`leonida-pc`](https://github.com/wiktorekdev/leonida-pc) is a PC installer/port for Leonida Menu v0.6 on LarpCity and says ViceOnline is not working/not ported. Its [`map_v06.tsv`](https://github.com/wiktorekdev/leonida-pc/blob/main/tools/data/map_v06.tsv) records PS5-menu to Xbox offsets, including timecycle/weather rows; it is an address map, not a standalone multiplayer implementation.
+
+## What this means for NextGenM
+
+### Clock and weather
+
+1. Add a **separate world-state message**, rather than overloading `PlayerState`: include a server timestamp or minute-of-day, clock mode/rate, and weather target plus transition progress/duration. Cache the authoritative state server-side and include it on join.
+2. Pick one authority (prefer server configuration; otherwise elect one stable world host). Do not accept every client's weather as an equal writer. ReVIved-MP's ambient-host/lowest-ID fallback is one concrete election policy.
+3. Extrapolate between snapshots using a monotonic local clock. Correct clock drift only past a threshold; distinguish fixed, frozen, real-time, and per-client/off modes.
+4. Apply the state only through a platform/game-thread callback. Add a yield/ownership rule for script resources and menus so they do not fight the server.
+5. Test two actual game instances for late join, clock wrap at midnight, pause/frozen clocks, repeated weather transitions, and resource override/resume. Protocol unit tests alone do not prove native behavior.
+
+### Passenger seats
+
+1. Keep the existing `vehicle_owner` and `seat` representation. Resolve the vehicle owner/car before seating the remote player, and only the vehicle owner should publish its transform.
+2. Define one canonical seat numbering at the protocol boundary and convert in exactly one game-adapter helper. Test driver, front passenger, rear passenger, invalid/unknown seat, occupied seat, and a two-seat vehicle. ReVIved-MP documents the cost of a one-slot conversion error.
+3. Check model seat capacity and current occupancy before calling the native; choose a deterministic free-seat fallback or report that no seat is available.
+4. Handle the game's autonomous tasks explicitly: prevent remote peds from jacking the driver, let a passenger exit until the game confirms it, and do not let an empty-car default move a player out of a valid passenger seat.
+5. Add a reproducible two-game/bot test with a 20-second seated interval, both parked and moving; assert the passenger remains in the same car/seat and the driver stays seated. Add a separate real-player test before calling it production-ready.
+
+### Existing integration boundary
+
+`ngm_game_api` is intentionally narrow and platform-specific; it currently has callbacks for local state, remote spawn/update/despawn, notifications, teleport, and vehicle spawning, but no world clock/weather callback. Add any world/seat application API there (or in a closely related game-thread interface), not inside the network core. NextGenM's protocol and scripting APIs already expose vehicle ownership/seat and entry/exit events, so the passenger work is primarily adapter correctness and runtime verification. See [`ngm_game.h`](../client/core/include/ngm_game.h), [architecture](ARCHITECTURE.md), and [protocol vehicle fields](PROTOCOL.md#vehicle-fields-meaningful-only-with-bit-0).
+
+## Repositories discovered but not used as implementation evidence
+
+The public repository searches also surfaced `ViceLink-Optimized`, `gta6-online`, `gta6-modding-sdk`, `ML6`, `GTA6Lens`, and several menu/asset projects. Their repository descriptions/topics are not enough to establish working multiplayer clock, weather, or passenger behavior; inspect a specific source file and test report before relying on them. `SixM` is not counted as a separate active implementation because its repository is archived and points users to ReVIved-MP.
