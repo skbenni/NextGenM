@@ -1,4 +1,5 @@
-# NextGenM
+# NextGenM 
+## Note: I am not updating this anymore active because i dont have so much time if you wanne make PRs i still merge it 
 
 **An open multiplayer platform for GTA VI, in the spirit of FiveM.**
 Anyone can run their own server (for example on an Ubuntu VPS). On PS5, players open the **NextGenM** app from the home screen, add or select a server, and the launcher starts GTA VI already connected.
